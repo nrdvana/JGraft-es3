@@ -51,11 +51,11 @@ TAP(function(t) {
       output= expression(['SPLIT', {sep: high, discard: true}]).apply('a' + high + 'b');
       t.is(JSON.stringify(output), '["a","b"]', 'a genuinely lone surrogate is a usable separator');
       output= new JGraft(['JGRAFT', {v: 1},
-         ['SPLIT', '', ['COPY', 'x', 1]]]).apply('a' + emoji + 'b');
-      t.is(output, 'axb', 'SPLIT actions address logical characters');
+         ['ATSPLIT',['NODE'], '', ['COPY', 'x', 1]]]).apply('a' + emoji + 'b');
+      t.is(output, 'axb', 'ATSPLIT actions address logical characters');
       text= emoji + 'a' + emoji + ',' + emoji + 'b' + emoji;
       output= new JGraft(['JGRAFT', {v: 1},
-         ['SPLIT', {sep: ',', trim: emoji}, ['COPY', 'z', 1]]]).apply(text);
+         ['ATSPLIT',['NODE'], {sep: ',', trim: emoji}, ['COPY', 'z', 1]]]).apply(text);
       t.is(output, emoji + 'a' + emoji + ',' + emoji + 'z' + emoji, 'supplementary trimming metadata survives edits');
    });
 

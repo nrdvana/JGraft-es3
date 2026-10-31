@@ -34,14 +34,14 @@ var defaults= {mem: 67108864, ops: 1000000, new_obj: 100000, depth: 128};
 // Private numeric constants are deliberately immutable so Terser can fold
 // names and exclusive bounds such as HAS - 1 back into literal digits.
 var ACT_JGRAFT= -1,
-   ACT_AT= 0,
-   ACT_MATCH= 1,
-   ACT_IF= 2,
-   ACT_COPY= 3,
-   ACT_MOVE= 4,
-   ACT_SPLICE= 5,
-   ACT_SPLIT= 6,
-   ACT_LOG= 10;
+   ACT_RAISE= 0,
+   ACT_AT= 1,
+   ACT_ATSPLIT= 2,
+   ACT_MATCH= 3,
+   ACT_IF= 4,
+   ACT_COPY= 5,
+   ACT_MOVE= 6,
+   ACT_SPLICE= 7;
 var EXPR= -5,
    CAP= -4,
    TEMP= -3,
@@ -97,7 +97,10 @@ var EXPR= -5,
    DIV= 77,
    MOD= 78;
 var TYPE_NULL= 0, TYPE_BOOLEAN= 1, TYPE_NUMBER= 2, TYPE_STRING= 3, TYPE_ARRAY= 4, TYPE_OBJECT= 5, TYPE_DATE= 6;
-var actions= {JGRAFT: ACT_JGRAFT, AT: ACT_AT, MATCH: ACT_MATCH, IF: ACT_IF, COPY: ACT_COPY, MOVE: ACT_MOVE, SPLICE: ACT_SPLICE, SPLIT: ACT_SPLIT, LOG: ACT_LOG};
+// A shared implicit REP body avoids constructing expressions per match.
+var repetitionBody= {3: [EXISTS]};
+var actions= {JGRAFT: ACT_JGRAFT, RAISE: ACT_RAISE, AT: ACT_AT, ATSPLIT: ACT_ATSPLIT,
+   MATCH: ACT_MATCH, IF: ACT_IF, COPY: ACT_COPY, MOVE: ACT_MOVE, SPLICE: ACT_SPLICE};
 var expressions= {EXPR: EXPR, CAP: CAP, TEMP: TEMP, STASH: STASH, CONST: CONST, NODE: NODE,
    HAS: HAS, IS: IS, NONE: NONE, ANY: ANY, ALL: ALL, EXISTS: EXISTS, ARRAY: ARRAY, STR: STR, NUM: NUM, BOOL: BOOL, DATE: DATE, WITH: WITH,
    SEQ: SEQ, SEQMAX: SEQMAX, SEQMIN: SEQMIN,
@@ -1616,9 +1619,9 @@ function sequenceValue(expression, scope, depth, options, cursor) {
          return branches && result !== -1? sequenceAll(result, branches, captures, cursor) : result;
       }
       if (id === REP) {
-         arity(expression, 4, 4);
-         minimum= argument(expression, 1, scope, depth, borrow);
-         maximum= argument(expression, 2, scope, depth, borrow);
+         arity(expression, 1, 4);
+         minimum= expression.length > 1? argument(expression, 1, scope, depth, borrow) : 0;
+         maximum= expression.length > 2? argument(expression, 2, scope, depth, borrow) : -1;
          if (!integer(minimum) || minimum < 0 || !integer(maximum) || maximum < -1
                || maximum > 0 && maximum < minimum)
             fail(invalidOperand, "Invalid repetition bounds");
@@ -1630,7 +1633,7 @@ function sequenceValue(expression, scope, depth, options, cursor) {
          count= 0;
          while (frontier !== -1 && count < maximum) {
             charge(1);
-            next= sequenceMerge(-1, sequenceApply(expression, 3,
+            next= sequenceMerge(-1, sequenceApply(expression.length < 4? repetitionBody : expression, 3,
                scope, depth, options, cursor, frontier), 0, end);
             count++;
             if (sequenceSame(frontier, next))
@@ -2099,7 +2102,7 @@ function evaluateValue(expression, scope, depth, borrowed) {
             return iterate(expression, scope, depth, id);
          else { // SPLIT=62, JOIN=63
             arity(expression, 2, 3);
-            local= argument(expression, 1, scope, depth, splitConfig);
+            local= argument(expression, 1, scope, depth, splitConfig, id === JOIN);
             value= operand(expression, scope, depth, 2);
             return id < SPLIT + 1? splitString(value, local, depth) : joinArray(value, local);
          }
@@ -2670,7 +2673,8 @@ function splitPattern(source, scope, depth) {
    return result;
 }
 
-function splitConfig(source, scope, depth) {
+// Only joining evaluates a regex fallback; SPLIT records actual separators.
+function splitConfig(source, scope, depth, joining) {
    var result= make(), names, key, i, raw, simple= type(source) !== TYPE_OBJECT;
    result.scope= scope;
    if (simple) {
@@ -2696,9 +2700,9 @@ function splitConfig(source, scope, depth) {
    result.pattern= simple? splitPattern(get(source, "sep"), scope, depth + 1)
       : argument(source, "sep", scope, depth, splitPattern);
    result.variable= result.pattern.regex && !result.keep;
-   if (result.variable && !owns(source, "default"))
+   if (joining && result.variable && !owns(source, "default"))
       fail(invalidOperand, "A regex SPLIT separator requires a default");
-   result.separator= result.keep? "" : result.variable
+   result.separator= result.keep || !joining && result.variable? "" : result.variable
       ? argument(source, "default", scope, depth, borrow) : result.pattern.expression;
    if (!isString(result.separator))
       fail(invalidOperand, "A regex SPLIT separator requires a string default");
@@ -2862,14 +2866,15 @@ function joinArray(array, config) {
    return pieces.join("");
 }
 
+// action has already resolved ATSPLIT's path and selected its existing node.
+// Keep the evaluated configuration across both phases, including replacement.
 function splitAction(expression, scope, depth) {
    var config, value, i;
-   arity(expression, 2, Infinity);
-   config= argument(expression, 1, scope, depth, splitConfig);
+   config= argument(expression, 2, scope, depth, splitConfig, true);
    value= splitString(read(scope.node, depth), config, depth);
    write(scope.node, value, depth, true);
-   charge(expression.length - 2);
-   for (i= 2; i < expression.length; i++)
+   charge(expression.length - 3);
+   for (i= 3; i < expression.length; i++)
       argument(expression, i, scope, depth, action);
    value= joinArray(read(scope.node, depth), config);
    write(scope.node, value, depth, true);
@@ -2910,17 +2915,17 @@ function declarations(metadata, key, scope, depth) {
 // Retain one complete diagnostic only after all operands succeed. Value
 // evaluation owns its data; export private dates before exposing the snapshot.
 // Unicode scalar decoding permits paired surrogates but rejects lone ones.
-function logAction(expression, scope, depth) {
+function raiseAction(expression, scope, depth) {
    var level= get(expression, 1), message, info, point, entry, code, i;
    arity(expression, 3, 4);
    if (isString(level))
       level= level === "info"? 0 : level === "warn"? 1 : level === "fail"? 2 : -1;
    if (level !== 0 && level !== 1 && level !== 2)
-      fail(invalidGraft, "Invalid LOG level");
+      fail(invalidGraft, "Invalid RAISE level");
    code= isArray(get(expression, 2))? invalidTarget : invalidGraft;
    message= argument(expression, 2, scope, depth);
    if (!isString(message))
-      fail(code, "LOG requires a string message");
+      fail(code, "RAISE requires a string message");
    info= stringInfo(message);
    charge(message.length);
    for (i= 0; i < message.length; i+= character(info, i, true)) {
@@ -2928,7 +2933,7 @@ function logAction(expression, scope, depth) {
       if (point < 32 || point >= 127 && point < 160
             || point >= 0xD800 && point <= 0xDFFF
             || point >= 0xFDD0 && point <= 0xFDEF || (point & 65535) >= 65534)
-         fail(code, "Forbidden LOG message codepoint");
+         fail(code, "Forbidden RAISE message codepoint");
    }
    entry= make();
    entry.level= level;
@@ -2954,12 +2959,15 @@ function action(expression, inherited, depth) {
    scope= scopeCopy(inherited);
    // TEMP lasts for exactly this action, including all pairs of one COPY.
    scope.temp= holder(make(), true);
-   // Integer IDs are -1..6 or LOG=10. Validate the gaps once so every
-   // decision below needs only its partition's upper bound.
-   if (id < ACT_JGRAFT || id > ACT_SPLIT && id !== ACT_LOG)
+   // Validated integer IDs are contiguous, JGRAFT=-1 through SPLICE=7.
+   if (id < ACT_JGRAFT || id > ACT_SPLICE)
       fail(invalidGraft, "Unsupported action");
+   if (id === ACT_RAISE) {
+      raiseAction(expression, scope, depth);
+      return;
+   }
    if (id < ACT_COPY + 1) {
-      if (id < ACT_AT + 1) {
+      if (id < ACT_ATSPLIT + 1) {
          if (id < ACT_JGRAFT + 1) { // JGRAFT=-1
             arity(expression, 2, Infinity);
             metadata= get(expression, 1);
@@ -2975,16 +2983,20 @@ function action(expression, inherited, depth) {
             // Constant declarations can see the parent's stash before this reset.
             scope.stash= holder(make(), true);
             i= 2;
-         } else { // AT=0
-            arity(expression, 2, Infinity);
+         } else { // AT=1, ATSPLIT=2 share navigation; RAISE=0 returned above.
+            arity(expression, id === ACT_AT? 2 : 3, Infinity);
             reference= argument(expression, 1, scope, depth, path);
             if (reference.namespace !== 0)
-               fail(invalidGraft, "AT requires a NODE reference");
+               fail(invalidOperand, "AT requires a NODE reference");
             read(reference, depth);
             scope.node= reference;
+            if (id === ACT_ATSPLIT) {
+               splitAction(expression, scope, depth);
+               return;
+            }
             i= 2;
          }
-      } else if (id < ACT_MATCH + 1) { // MATCH=1
+      } else if (id < ACT_MATCH + 1) { // MATCH=3
          arity(expression, 2, Infinity);
          value= argument(expression, 1, scope, depth, captureMatch);
          if (value === false) {
@@ -2994,7 +3006,7 @@ function action(expression, inherited, depth) {
          }
          scope.cap= holder(value, true);
          i= 2;
-      } else if (id < ACT_IF + 1) { // IF=2
+      } else if (id < ACT_IF + 1) { // IF=4
          charge(expression.length);
          for (i= 1; i + 1 < expression.length; i+= 2)
             if ((value= argument(expression, i, scope, depth, captureMatch)) !== false) {
@@ -3006,7 +3018,7 @@ function action(expression, inherited, depth) {
          if (i < expression.length)
             argument(expression, i, scope, depth, action);
          return;
-      } else { // COPY=3
+      } else { // COPY=5
          if (expression.length % 2 !== 1)
             fail(invalidGraft, "COPY requires value/path pairs");
          charge(expression.length);
@@ -3021,14 +3033,8 @@ function action(expression, inherited, depth) {
          }
          return;
       }
-   } else if (id < ACT_SPLICE + 1) { // MOVE=4, SPLICE=5
+   } else { // MOVE=6, SPLICE=7
       (id < ACT_MOVE + 1? move : splice)(expression, scope, depth);
-      return;
-   } else if (id < ACT_SPLIT + 1) { // SPLIT=6
-      splitAction(expression, scope, depth);
-      return;
-   } else { // LOG=10; 7..9 and >10 were rejected above.
-      logAction(expression, scope, depth);
       return;
    }
    charge(expression.length - i);

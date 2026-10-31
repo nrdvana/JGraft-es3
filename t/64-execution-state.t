@@ -7,11 +7,11 @@ TAP(function(t) {
    }
    t.subtest('reentrant host calls restore execution state',function(t) {
       var stringify=JSON.stringify,nestedOutput,earlyError,fatalError,hookCalls=0,output;
-      var inner=new JGraft(['JGRAFT',{v:1},['LOG','info','inner'],['COPY',1,'done']]);
+      var inner=new JGraft(['JGRAFT',{v:1},['RAISE','info','inner'],['COPY',1,'done']]);
       var early=new JGraft(['JGRAFT',{v:1}],{limits:{ops:0}});
-      var fatal=new JGraft(['JGRAFT',{v:1},['LOG','fail','inner failure']]);
-      var outer=new JGraft(['JGRAFT',{v:1},['LOG','info','outer before'],
-         ['COPY',['CASTSTR',['NODE','number']],'text'],['LOG','warn','outer after',['NODE']]]);
+      var fatal=new JGraft(['JGRAFT',{v:1},['RAISE','fail','inner failure']]);
+      var outer=new JGraft(['JGRAFT',{v:1},['RAISE','info','outer before'],
+         ['COPY',['CASTSTR',['NODE','number']],'text'],['RAISE','warn','outer after',['NODE']]]);
       // Simulate a host JSON implementation that enters JGraft while formatting
       // a number. No input object methods or new application callbacks are used.
       JSON.stringify=function(value) {
@@ -40,8 +40,8 @@ TAP(function(t) {
       t.is(fatalError.logs[0].message,'inner failure','fatal diagnostics retain the inner attempt');
    });
    t.subtest('foreign nested failures retain their identity',function(t) {
-      var stringify=JSON.stringify,inner=new JGraft(['JGRAFT',{v:1},['LOG','fail','inner']]),nestedError,outerError;
-      var outer=new JGraft(['JGRAFT',{v:1},['LOG','info','before'],
+      var stringify=JSON.stringify,inner=new JGraft(['JGRAFT',{v:1},['RAISE','fail','inner']]),nestedError,outerError;
+      var outer=new JGraft(['JGRAFT',{v:1},['RAISE','info','before'],
          ['COPY',['IS',['CASTSTR',['NODE','number']],'0.5'],'matched']]);
       JSON.stringify=function(value) {
          if(value===0.5) {

@@ -22,8 +22,8 @@ TAP(function(t) {
       }
       t.is(new JGraft(value([-0])).apply(1),1,'negative zero remains NODE=0');
    });
-   t.subtest('action gaps and extremes remain rejected',function(t) {
-      var ids=[-1e20,-100,-2,7,8,9,11,100,1e20],i;
+   t.subtest('unassigned action IDs and extremes remain rejected',function(t) {
+      var ids=[-1e20,-100,-2,8,9,10,11,100,1e20],i;
       for(i=0;i<ids.length;i++)
          t.is(errorOf(['JGRAFT',{v:1},[ids[i]]],{}).code,'INVALID_GRAFT','action ID '+ids[i]);
    });

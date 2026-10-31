@@ -123,7 +123,7 @@ TAP(function(t) {
          'LOCAL numeric binding names are coerced to strings');
       t.is(run({}, ['COPY', [[1]], ['NODE'], 2, false]).length, 2, 'root replacement precedes append resolution');
       var error= errorOf(new JGraft(['JGRAFT', {v: 1}, ['AT', ['STASH'], ['COPY', 1, 'a']]]), {});
-      t.is(error.code, 'INVALID_GRAFT', 'AT cannot select an external namespace');
+      t.is(error.code, 'INVALID_OPERAND', 'AT cannot select an external namespace');
       error= errorOf(new JGraft(['JGRAFT', {v: 1}, ['COPY', 1, 'a', ['FAIL'], 'b']]), {});
       t.is(error.inputPath.length, 0, 'expression failure does not retain the previous destination path');
    });

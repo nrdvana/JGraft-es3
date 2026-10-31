@@ -126,7 +126,7 @@ TAP(function(t) {
 
    t.subtest('SPLIT metadata construction and basic expressions', function(t) {
       var output= graft([
-         ['SPLIT', {sep: ['ANY', ',', ';'], default: ',', trim: ' '},
+         ['ATSPLIT', ['NODE'], {sep: ['ANY', ',', ';'], default: ',', trim: ' '},
             ['COPY', [[['NODE', 1], ['NODE', 0]]], ['NODE']]]
       ]).apply(' a ; b ');
       t.is(output, ' b ; a ', 'constructed arrays preserve direct-reference trimming and separators');

@@ -100,7 +100,7 @@ TAP(function(t) {
    check('a', ['STR',['NONE']], true, 'empty NONE succeeds without consuming');
    check('a', ['STR',['ANY']], 'INVALID_GRAFT', 'ANY requires an argument');
    check('a', ['STR',['ALL']], 'INVALID_GRAFT', 'ALL requires an argument');
-   check('a', ['STR',['REP',0,1]], 'INVALID_GRAFT', 'REP requires bounds and a body');
+   check('a', ['STR',['REP',0,1]], true, 'REP defaults its omitted body to EXISTS');
    check([1], [[['REP',0,1,1]]], 'INVALID_GRAFT', 'REP cannot initiate array sequence context');
    check([1], ['REP',0,1,1], 'INVALID_GRAFT', 'REP is illegal outside sequence context');
    check('a', ['STR',['ANY','a',['UNKNOWN']]], 'INVALID_GRAFT', 'syntax errors escape alternative probes');
@@ -202,6 +202,21 @@ TAP(function(t) {
          new JGraft(['JGRAFT',{v:1},['MATCH',[[term]]]],{limits:{depth:20}}).apply(input);
       } catch (caughtDepth) { error= caughtDepth; }
       t.is(error && error.code, 'RESOURCE_LIMIT', 'nested sequence depth is bounded');
+   });
+   t.subtest('implicit REP bodies retain resource and existence checks',function(t) {
+      var input=[],i,error,instance;
+      for(i=0;i<300;i++)input.push(i);
+      instance=new JGraft(['JGRAFT',{v:1},['MATCH',['IS',[[['SEQ',['REP']]]]]]],
+         {limits:{ops:200}});
+      try {instance.apply(input);} catch(caught) {error=caught;}
+      t.is(error && error.code,'RESOURCE_LIMIT','implicit consumption uses the operation budget');
+      t.is(input.length,300,'a resource failure preserves the input');
+      instance=new JGraft(['JGRAFT',{v:1},['MATCH',['IS',[[['SEQ',['REP']]]]]]]);
+      input=[1,2];delete input[1];error=null;
+      try {instance.apply(input);} catch(missing) {error=missing;}
+      t.is(error && error.code,'NO_MATCH','implicit EXISTS cannot consume an array hole');
+      input=[1,2];
+      t.ok(instance.apply(input)===input,'the shared default body remains reusable after failure');
    });
    t.done_testing();
 });

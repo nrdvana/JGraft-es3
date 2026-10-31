@@ -86,14 +86,14 @@ TAP(function(t) {
       test=fixture(null,null);test.logs={};
       t.ok(!check(test,logged).success,'non-array log expectations are rejected');
       test=fixture(null,null);test.logs=[record];
-      test.jgraft=['JGRAFT',{v:1},['LOG','info','message']];
+      test.jgraft=['JGRAFT',{v:1},['RAISE','info','message']];
       t.ok(check(test).success,'default adapter omits implementation-specific paths');
       test=fixture(null);test.errors={NO_MATCH:true};
       test.logs=[{level:2,message:'reason',data:null}];
-      test.jgraft=['JGRAFT',{v:1},['LOG','fail','reason',null]];
+      test.jgraft=['JGRAFT',{v:1},['RAISE','fail','reason',null]];
       t.ok(check(test).success,'default adapter collects fatal records before propagating errors');
       test=fixture(null,null);test.logs=[];
-      test.jgraft=['JGRAFT',{v:1},['LOG','info','unwanted']];
+      test.jgraft=['JGRAFT',{v:1},['RAISE','info','unwanted']];
       t.ok(!check(test).success,'default adapter checks empty expectations');
    });
 

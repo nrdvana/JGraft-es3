@@ -105,7 +105,7 @@ TAP(function(t) {
       graft= new JGraft(['JGRAFT',{v:1},['COPY',[[]],['STASH','list']],['SPLICE',['STASH','list',0],0,date(d1)],
          ['COPY',['STASH','list',0,'year'],['NODE']]]);
       t.is(graft.apply(null),2024,'SPLICE into stash retains internal date precision and virtual fields');
-      graft= new JGraft(['JGRAFT',{v:1},['SPLIT',',',['COPY',['CASTDATE',['NODE',0]],0]]]);
+      graft= new JGraft(['JGRAFT',{v:1},['ATSPLIT',['NODE'],',',['COPY',['CASTDATE',['NODE',0]],0]]]);
       t.is(graft.apply('20240101,other'),'2024-01-01,other','SPLIT reassembly sees an exported string and retains separator metadata');
    });
 

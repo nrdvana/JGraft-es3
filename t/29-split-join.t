@@ -31,17 +31,17 @@ TAP(function(t) {
       t.is(value,['a',',','b'],'keep ignores default without evaluating intentional failures');
       value= expression(['SPLIT',{sep:'b',keep:'@',trim:'b'}]).apply('aba');
       t.is(value,['a','','a'],'separator elements retained by keep participate in trimming');
-      value= new JGraft(['JGRAFT',{v:1},['SPLIT',{sep:'b',keep:'@',trim:'b'}]]).apply('aba');
+      value= new JGraft(['JGRAFT',{v:1},['ATSPLIT',['NODE'],{sep:'b',keep:'@',trim:'b'}]]).apply('aba');
       t.is(value,'aba','separator-element trimming metadata restores the round trip');
    });
 
    t.subtest('zero-width separator boundaries and metadata',function(t) {
       var value= expression(['SPLIT',{sep:['SEQ'],keep:'@'}]).apply('ab');
       t.is(value,['a','','b'],'keep emits an interior empty separator without a synthetic terminal separator');
-      value= new JGraft(['JGRAFT',{v:1},['SPLIT',
+      value= new JGraft(['JGRAFT',{v:1},['ATSPLIT',['NODE'],
          {sep:['ANY',',',''],default:'!'},['COPY','c',2]]]).apply('a,b');
       t.is(value,'a,b,c','the final field inherits its predecessor separator when an empty match flushes the remainder');
-      value= new JGraft(['JGRAFT',{v:1},['SPLIT',
+      value= new JGraft(['JGRAFT',{v:1},['ATSPLIT',['NODE'],
          {sep:['ANY',':',''],default:'!'},['COPY','x',4]]]).apply('a:bcd');
       t.is(value,'a:bcdx','actual interior zero-width separators remain empty in metadata');
    });
@@ -96,7 +96,7 @@ TAP(function(t) {
 
    t.subtest('ownership, partial output, and instance reuse',function(t) {
       var input= {text:'a,b',keep:{}}, instance= new JGraft(['JGRAFT',{v:1},
-         ['AT',['NODE','text'],['SPLIT',',',['COPY','X',0],['COPY',['FAIL'],1]]]]);
+         ['AT',['NODE','text'],['ATSPLIT',['NODE'],',',['COPY','X',0],['COPY',['FAIL'],1]]]]);
       var error= errorOf(instance,input);
       t.is(error.code,'INVALID_TARGET','subaction failures propagate');
       t.is(input.text,'a,b','the temporary array never replaces the original input property');
@@ -117,13 +117,32 @@ TAP(function(t) {
       error= errorOf(expression(['SPLIT',{sep:',',rtrim:['SEQ',['UNKNOWN']]}]),'a');
       t.is(error.graftPath,[2,1,1,'rtrim',1],'trim errors identify the deferred child');
       var instance= new JGraft(['JGRAFT',{v:1},
-         ['SPLIT',{sep:['ANY',['FAIL'],','],default:','}],
+         ['ATSPLIT',['NODE'],{sep:['ANY',['FAIL'],','],default:','}],
          ['COPY',['NODE','missing'],['NODE']]]);
       error= errorOf(instance,'a,b');
       t.is(error.graftPath,[3,1],'completed pattern probes restore the outer graft path');
       var value= expression(['SPLIT',{sep:['EXPR','__proto__'],default:','}],null,
          {v:1,expr:['__proto__',['SEQ',',']]},false).apply('a,b');
       t.is(value,['a','b'],'common patterns use safe own-property access even on legacy engines');
+   });
+   t.subtest('ATSPLIT navigation preserves ownership and diagnostic paths',function(t) {
+      var input={text:'a,b',keep:{}},instance=new JGraft(['JGRAFT',{v:1},
+         ['ATSPLIT','text',',',['RAISE','info','tokens',['NODE']],['COPY','X',0]]]);
+      var output=instance.apply(input);
+      t.is(output.text,'X,b','the selected property is rejoined');
+      t.is(input.text,'a,b','the original property stays unchanged');
+      t.ok(output!==input && output.keep===input.keep,'copy-on-write preserves untouched sibling identity');
+      t.is(instance.logs[0],{level:0,message:'tokens',data:['a','b'],
+         graftPath:[2,3],inputPath:['text']},'nested actions report their physical graft and selected input paths');
+      instance=new JGraft(['JGRAFT',{v:1},['ATSPLIT','text',',',
+         ['COPY','X',0],['COPY',['FAIL'],1]]]);
+      var error=errorOf(instance,input);
+      t.is(error.partial.text,['X','b'],'failures preserve completed edits in the selected temporary array');
+      t.is(error.graftPath,[2,4,1],'operand errors include the explicit path and specification slots');
+      t.is(error.inputPath,['text'],'operand errors retain the selected input location');
+      t.is(input.text,'a,b','failed edits leave the original string intact');
+      error=errorOf(new JGraft(['JGRAFT',{v:1},['ATSPLIT',['STASH'],',']]),{});
+      t.is(error.code,'INVALID_OPERAND','wrong namespaces use the navigation operand error');
    });
    t.done_testing();
 });
