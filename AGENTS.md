@@ -7,12 +7,22 @@ early 2010s.
 
 The full specification for JGraft is available at `jgraft-spec/SpecV1.md`.
 The implementation should be able to apply every conceivable JGraft (within resource limits),
-but may disregard optional features (fuzzy matching, generating an "undo") to keep the code size
-down.  However, it should include the optional support for JavaScript Date objects.
+but may disregard optional features (like generating an "undo", or computing diffs) to keep the
+code size down.  However, it should include the optional support for JavaScript Date objects.
 
 Some ECMAScript5 features may be polyfilled, and the implementation may assume that a JSON
 library exists.  The implementation should also run un-altered in a full ES5 environment, and
 use "strict" mode.
+
+## Documentation
+
+The README.md in the root of the project should be a suer-facing description of the project,
+explaining the intended applications/environment of the library and how to integrate it into
+a project and how to use it.  All agent-facing implementation notes for development should be
+kept in IMPLEMENTATION.md.  Developer/Reviewer implementation notes should be maintained in
+block comments of the source code itself, grouped adjacent to the series of functions that
+implement a particular aspect.  These should be less verbose than the agent-facing notes, but
+explain enough for a reviewer to understand the purpose of the code.
 
 ## Resource Counters
 
@@ -35,10 +45,81 @@ too heavily against the limits.
       Maximum recursion depth of any expression, including the recursive structural iteration of
       expressions even if not implemented as recursive function calls.
 
-## Implementation Notes
+## API
 
 The library should be made available as window.JGraft, which should be both a constructor and
-a namespace for global functions.
+a namespace for global functions.  The API only needs to provide a means for constructing a
+JGraft from its specification, and applying that object to an input to generate an output.
+
+Structured error objects are preferred, but not to the degree of bulking up the implementation.
+
+## Code Style / Internal Design
+
+By example, code should look roughly like:
+
+    /* This function requires precondition blah, and computes whatever.
+     * It always results in X but does not check Y.
+     */
+    function foo(arg1, arg2) {
+       var x;
+       // this loop does A and B
+       // because of C, D, and E.
+       while (something) {
+          x = condition? x+1 : x+2;  // guard against problem F
+       }
+       return x;
+    }
+
+Ternary expressions should be used whenever they can reduce code size.  The usual criteria for
+"pretty code" take a lower priority than code size or even execution speed.  If you think the
+ternary makes the code harder to read, just add more comments.
+
+Traditional for loops should probably be preferred over the more modern callback style, unless
+the modern style can actually reduce code size.  (needing the "function" keyword in each loop
+body in ES3 is a hinderance to that).  Feel free to declare variables upfront and re-use them
+throughout a function for additional savings that a minifier might not be able to make.
+
+The entire library should be wrapped within a function evaluation to avoid polluting external
+namespaces, but don't add a level of indent for this.
+
+Because only one graft may execute at a time, and it has been found to provide significant
+minification benefits, it is acceptable to use global variables in place of a state object
+during graft execution.
+
+While best practices are to use '===' over '==', it saves a character per comparison to use '=='
+as long as you've asserted that the input is a non-null integer.  It is even more compact to
+write '>' if you have asserted that there are only two possible integer values being considered.
+You can rely on the minification tool to convert expressions like
+`var CONST=12; ...id > CONST-1...` into `id > 11`, which is the most compact way to express
+`id >= 12`, and remains readable during development.
+
+A normal implementation would use a table of action codes and a name-to-ID lookup hash.
+Encoding these explicitly would not minify well, though.  I suspect that a good approach to
+minify the table would be to encode the various forms of each directive into a compact
+string notation which can be unpacked and converted to an anonymous function lazily.  For
+example, "HASnmv?8" could parse the leading uppercase characters to discover the symbolic name
+of the directive, the next character could indicate the expression type and/or possible return
+types of the expression, the characters after that would indicate the argument types and whether
+they were optional, possibly listing multiple forms separated by comma, and a final argument
+would be an encoding of which function reference should be executed after all the arguments are
+checked.  The choice of how best to represent repeating arguments or argument pairs needs careful
+consideration to choose encodings that are both compact and require the least code to unpack.
+One promising option is to use a single character to mean "repeating name/value expr pairs"
+and a different single character to mean "repeating ref expr/value expr pairs" and so on, or
+perhaps it is more efficient to collect generic "pairs" and let the expression handler validate
+the types of each pair.  Explore multiple solutions and choose the one that minifies the best.
+These strings could be concatenated and delivered to a function that builds the table
+as something like `init_op_table(actions, -1, "JGRAFT...,RAISE...,AT...,");`, even eliminating
+the commas if the argument notation can't contain uppercase letters.  To reduce startup
+overhead, the table builder could just leave the strings in the table slots until the first use
+of that directive at which time it inflates the string to a proper entry with attributes and an
+argument-validation function.
+
+Also explore the possibility of splitting the implementation into two files, where the second
+could be fetched from the server at the first instance where less common features are required.
+Don't worry about this if the overall implementation fits in around 50K minified.  This could
+even be a way to provide the optional "undo" feature, when requested, along with a generic
+"diff" tool.
 
 JGraft permits arbitrary property names on objects, including `__proto__`.  An ES3 implementation
 will need to be continuously guarding against this, possibly just by using a helper function to
@@ -62,11 +143,6 @@ But, don't pre-minimize the identifiers in the code; use natural variable names 
 they will be replaced by a minification tool.  Also try to main complete but concise
 documentatinon on the semantics of each helper function.
 
-There should be an object enclosing the state that applies a JGraft, but aside from that not many
-custom classes are likely required for the implementation.  Don't necessarily avoid object
-oriented design, but consider whether adding a class will increase or decrease the overall code
-size.
-
 To isolate edits from the original input, the library should use the copy-on-write approach of
 shallow-cloning parents of a change up to the root element.  To avoid doing this repeatedly, a
 parallel tree should be built to track which elements have been previously cloned. So, a write
@@ -77,34 +153,6 @@ create "cloned.a.b= {}" and then proceed with modifying property 'c'.  This also
 for the shared and temp namespace if shared data ends up there.  Actually, if you have better
 ideas for handling copy-on-write, feel free to use that instead and notify me in the prompt so
 I can update these instructions.
-
-## Code Style
-
-By example, code should look roughly like:
-
-    // This function requires precondition blah, and computes whatever.
-    // It always results in X but does not check Y.
-    function foo(arg1, arg2) {
-       var x;
-       // this loop does etc. etc.
-       // because of reasons.
-       while (something) {
-          x = condition? x+1 : x+2;
-       }
-       return x;
-    }
-
-Ternary expressions should be used whenever they can reduce code size.  The usual criteria for
-"pretty code" take a lower priority than code size or even execution speed.  If you think a
-human would find a snippet of code confusing, add more comments.
-
-Traditional for loops should probably be preferred over the more modern callback style, unless
-the modern style can actually reduce code size.  (needing the "function" keyword in each loop
-body in ES3 is a hinderance to that).  Feel free to declare variables upfront and re-use them
-throughout a function for additional savings that a minifier might not be able to make.
-
-The entire library should be wrapped within a function evaluation to avoid polluting external
-namespaces, but don't add a level of indent for this.
 
 ## Testing
 
