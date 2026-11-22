@@ -127,6 +127,13 @@ sub run_test {
       -f $path or die "TestJGraft dependency does not exist: $path\n";
       $path;
    } @load;
+   # JGRAFT_JS substitutes another build (preprocessed or minified) for the
+   # library source, so the whole suite can be run against it.
+   if (defined $ENV{JGRAFT_JS} && length $ENV{JGRAFT_JS}) {
+      my $build= abs_path($ENV{JGRAFT_JS});
+      defined $build && -f $build or die "JGRAFT_JS does not exist: $ENV{JGRAFT_JS}\n";
+      @load= map { m{/src/JGraft\.js\z}? $build : $_ } @load;
+   }
    # The shared helper is always available, just as in the browser wrapper.
    @load= grep { abs_path($_) ne "$lib/TestJGraft.js" } @load;
    my $mode= $ENV{TESTJS};

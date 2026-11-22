@@ -9,8 +9,8 @@ FROM debian:13
 
 RUN apt-get update && apt-get install -y \
       ca-certificates fontconfig \
-      bzip2 gzip unzip zip curl gosu jq lsof procps git \
-      nodejs node-corepack npm \
+      bzip2 gzip unzip zip curl gosu jq lsof procps linux-perf git \
+      nodejs node-corepack npm\
       perl libmojolicious-perl \
  && rm -rf /var/lib/apt/lists/*
 

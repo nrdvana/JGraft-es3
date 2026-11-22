@@ -39,15 +39,15 @@ var T_NULL= 1, T_BOOL= 2, T_NUM= 4, T_STR= 8, T_ARR= 16, T_OBJ= 32, T_DATE= 64, 
 
 /* Opcode IDs referenced by name in the code; Terser folds them. */
 var X_CAP= -5, X_TEMP= -4, X_STASH= -3, X_CONST= -2, X_EX= -1, X_NODE= 0,
-   X_ANY= 1, X_ALL= 2, X_HAS= 3, X_IS= 4, X_NONE= 5, X_EXISTS= 6, X_ARRAY= 7, X_STR= 8,
+   X_ALL= 1, X_ANY= 2, X_NONE= 3, X_HAS= 4, X_IS= 5, X_EXISTS= 6, X_ARRAY= 7, X_STR= 8,
    X_NUM= 9, X_BOOL= 10, X_DATE= 11, X_CHARS= 12, X_WITH= 13, X_REP= 14, X_START= 15,
    X_END= 16, X_CAN= 17, X_CANT= 18, X_SEQ= 19, X_GROUP= 20, X_LONG= 21, X_SHORT= 22,
    X_NEAR= 23, X_CAPTURE= 40, X_DATA= 41, X_LOCAL= 42, X_ACT= 43, X_VAL= 44, X_PAT= 45,
    X_REG= 46, X_CASTBOOL= 47, X_CASTNUM= 48, X_CASTSTR= 49, X_CASTDATE= 50, X_LENGTH= 51,
    X_PROPS= 52, X_PROPV= 53, X_MKOBJ= 54, X_SLICE= 55, X_CONCAT= 56, X_SPLIT= 57,
    X_JOIN= 58, X_NOT= 59, X_AND= 60, X_OR= 61, X_CASE= 62, X_FAIL= 63, X_CURPROP= 64,
-   X_MAP= 65, X_REDUCE= 66, X_FILTER= 67, X_LESS= 68, X_LESSEQ= 69, X_ADD= 70, X_SUB= 71,
-   X_MUL= 72, X_DIV= 73, X_MOD= 74, X_POW= 75, X_LOG= 76, X_ROUND= 77;
+   X_MAP= 65, X_REDUCE= 66, X_FILTER= 67, X_LESS= 68, X_LESSEQ= 69, X_ADD= 70, X_MUL= 71,
+   X_SUB= 72, X_DIV= 73, X_MOD= 74, X_POW= 75, X_LOG= 76, X_ROUND= 77;
 var A_JGRAFT= -1, A_RAISE= 0, A_AT= 1, A_ATSPLIT= 2, A_MATCH= 3, A_IF= 4, A_COPY= 5,
    A_MOVE= 6, A_SPLICE= 7, A_WHILE= 8, A_CALL= 9;
 
@@ -478,8 +478,8 @@ var expressions= {}, actions= {};
    );
    build_table(expressions, -5,
       "CAPv0*k"      + "TEMPv1*k"     + "STASHv0*k"    + "CONSTv0*k"
-    + "EXv11p"       + "NODEv0*k"     + "ANYb1*m"      + "ALLb1*m"
-    + "HASb12mv"     + "ISb12mv"      + "NONEb1*m"     + "EXISTSb01p"
+    + "EXv11p"       + "NODEv0*k"     + "ALLb1*m"      + "ANYb1*m"
+    + "NONEb1*m"     + "HASb12mv"     + "ISb12mv"      + "EXISTSb01p"
     + "ARRAYb0*iq"   + "STRb01r"      + "NUMb02zz"     + "BOOLb00"
     + "DATEb00"      + "CHARSb0*x"    + "WITHb3&mlv"   + "REPb03uiq"
     + "STARTb00"     + "ENDb00"       + "CANb0*q"      + "CANTb0*q"
@@ -493,9 +493,9 @@ var expressions= {}, actions= {};
     + "PROPSy01o"    + "PROPVy01o"    + "MKOBJo1&wsv"  + "SLICEt12xt"
     + "CONCATt1*t"   + "SPLITy12@s"   + "JOINs12@y"    + "NOTb1*b"
     + "ANDb1*b"      + "ORb1*b"       + "CASEv2%mvv"   + "FAILf00"
-    + "CURPROPe00"   + "MAPy12vy"     + "REDUCEv34vlvy"+ "FILTERy12my"
-    + "LESSb12vv"    + "LESSEQb12vv"  + "ADDn0*x"      + "SUBn22nn"
-    + "MULn0*x"      + "DIVn22nn"     + "MODn22nn"     + "POWn12nn"
+    + "CURPROPe00"   + "MAPy12vy"     + "REDUCEv34vlvy" + "FILTERy12my"
+    + "LESSb12vv"    + "LESSEQb12vv"  + "ADDn0*x"      + "MULn0*x"
+    + "SUBn22nn"     + "DIVn22nn"     + "MODn22nn"     + "POWn12nn"
     + "LOGn12nn"     + "ROUNDg02xg"
    );
 })();
@@ -780,7 +780,7 @@ function matchValue(spec, value, literal) {
 /* A directive in match context. */
 function matchOp(expr) {
    var savedDir= currentDir, def= entry(currentDir= expr, expressions), opcode= def.i, length= sizeOf(expr), value= nodeVal, i, result, savedScope, savedIs, temp, type;
-   if (opcode < X_ANY || opcode > X_NEAR) {
+   if (opcode < X_ALL || opcode > X_NEAR) {
       if (opcode == X_EX) {
          temp= macro(expr);
          if (temp.k != X_VAL) {
@@ -817,7 +817,7 @@ function matchOp(expr) {
       if (length > 2) {
          temp= av(expr, 2, "v");
          // a reference or function spec is evaluated against the original node
-         type= isDir(expr[1]) && ((i= entry(expr[1], expressions).i) < X_ANY || i > X_NEAR) && (i != X_EX || macro(expr[1]).k == X_VAL);
+         type= isDir(expr[1]) && ((i= entry(expr[1], expressions).i) < X_ALL || i > X_NEAR) && (i != X_EX || macro(expr[1]).k == X_VAL);
          result= matchValue(type? val(expr[1]) : expr[1], temp, type);
       }
       else result= match(expr[1]);
@@ -863,7 +863,7 @@ function matchOp(expr) {
    case X_CHARS:
       result= inChars(expr, value);
       break;
-   default: // WITH
+   default: // only X_WITH
       savedScope= tempOver;
       bind(expr, 2);
       result= match(expr[1]);
@@ -1107,7 +1107,7 @@ function prep(spec, tracked) {
          }
          if (rxMode) node.w= undefined;
       }
-      else if (opcode < X_ANY || opcode > X_NEAR) {
+      else if (opcode < X_ALL || opcode > X_NEAR) {
          // references and functions are evaluated per element
          if (rxMode) node.w= undefined;
       }
@@ -1761,7 +1761,7 @@ function exec(expr) {
       });
       tempOver= savedOver;
       break;
-   default:
+   default: // only X_CAPTURE..X_ROUND
       result= execMore(expr, opcode, length);
    }
    depth--;
@@ -2096,7 +2096,7 @@ function execMore(expr, opcode, length) {
       if (Math.pow(left, temp) == right) result= temp;
       result= fin(result);
       break;
-   default:
+   default: // only X_ROUND
       result= round(expr);
    }
    return result;

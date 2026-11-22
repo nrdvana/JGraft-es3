@@ -128,7 +128,7 @@ Run `prove` from the repository root. The suite is Perl TAP driving JavaScript
 and needs no npm packages. `TESTJS=node`, `TESTJS=phantomjs` or `TESTJS=all`
 selects the engine; the default is PhantomJS when installed, otherwise Node.
 
-`t/20-*.t` run the 3,207 conformance cases supplied by the specification
+`t/20-*.t` run the 3,363 conformance cases supplied by the specification
 (`jgraft-spec/conformance`, a Git submodule), using their `lazy` expectations.
 `t/30`–`t/32` add checks the fixtures cannot make: that the input is never
 modified, with a randomised editing test, and a randomised comparison of the

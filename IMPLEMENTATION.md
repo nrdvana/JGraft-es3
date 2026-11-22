@@ -6,10 +6,10 @@ Agent-facing notes for the rewrite of `src/JGraft.js` against the current
 
 ## Status
 
-`src/JGraft.js` is a complete rewrite for spec `fd1717f`. All 3,207 conformance
+`src/JGraft.js` is a complete rewrite for spec `56593f6`. All 3,363 conformance
 cases pass (`lazy` expectations) on PhantomJS 1.9.2, Node 0.10.48 and current
-Node, in both source and minified form. Minified size is 38,524 bytes (17,212
-gzipped) with the Terser command under [Engines and build](#engines-and-build),
+Node, in both source and minified form. Minified size is 38,499 bytes (17,178
+gzipped), or 38,171 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
 after one size pass (it was 43,737 before). The previous implementation is in Git history
 (`src/JGraft.js` before the rewrite).
 
@@ -60,7 +60,8 @@ Sections of `src/JGraft.js`, in file order:
 
 ## What the fixtures require of lazy mode
 
-`jgraft-spec/conformance` has 3,207 leaf cases in 22 files. Every `lazy`
+`jgraft-spec/conformance` has 3,363 leaf cases in 23 files
+(`94-directive-ids.json` is the only one that uses numeric opcodes). Every `lazy`
 expectation is deterministic except three numeric-range cases in file 06 that
 allow `output` or `runtime_error`. Consequences:
 
@@ -466,6 +467,24 @@ Done in the first pass (bytes saved, minified):
     The name check `/^[A-Z]/` stays so a numeric string cannot select an
     opcode key.
 
+Switch preprocessing (`tools/switchtree.js`, see Engines and build) saves 310
+bytes minified but only about 30 gzipped. Per switch: matchOp 57, exec 127,
+execMore 105, act 20. It is less than the case/break byte count suggests
+because most branch bodies are statement lists that need braces as if/else
+arms. A balanced tree minifies smaller than a linear `else if` chain (by
+about 75 bytes).
+
+Renumbering opcodes for it gains little: with the current IDs the tool
+already needs only one comparison more than the minimum (branches - 1). Making
+every branch contiguous (NONE next to ANY; LENGTH, NOT..FILTER directly after
+REG; MUL next to ADD) gives 38,149 bytes, 41 fewer (gzip 13 fewer). All 3,207
+fixtures of that time passed with those IDs (they named every directive).
+The spec has since adopted the ALL/ANY/NONE and
+MUL/SUB part of that (spec `7394c4b`); the LENGTH/NOT..FILTER move was not
+made. `tools/renumber-opcodes.js` rewrites the table
+strings and constants together for such experiments (its header lists the
+order-dependent comparisons it does not rewrite).
+
 Naming: locals, parameters and module state use full names, which Terser
 mangles, so they cost nothing. Properties are not mangled, so the fields of
 internal records stay one or two letters and are listed in a legend above the
@@ -585,6 +604,28 @@ partial output.
         wc -c < /tmp/JGraft.min.js; gzip -9 -n -c /tmp/JGraft.min.js | wc -c
 
     Minified output must be run through the test suite on all three engines.
+  * `tools/switchtree.js` is an optional build step that rewrites the four
+    opcode switches as binary searches of comparisons before minifying
+    (38,499 -> 38,171 bytes, gzip 17,178 -> 17,144):
+
+        node tools/switchtree.js src/JGraft.js > /tmp/JGraft.pre.js
+        terser /tmp/JGraft.pre.js --ecma 5 --ie8 --compress passes=3 --mangle --format ascii_only=true --output /tmp/JGraft.min.js
+
+    The source keeps its `switch` statements; never hand-edit the output.
+    The tool reads the `X_*` / `A_*` constants, so changing IDs needs no other
+    change. A `default: // only X_A..X_B, X_C` comment tells it which
+    unlabelled IDs can reach the default clause (the code before the switch
+    has excluded the rest); a wrong hint produces wrong code, so after
+    touching a switch or a hint, build with `--check` (adds a runtime
+    assertion of the assumed ID set) and run the suite on that build.
+    `fail` is assumed never to return (`--noreturn` to change). The tool's
+    header comment documents the options and the fall-through handling.
+  * `tools/perf-workload.js build.js` does a fixed amount of work for
+    comparing builds under `perf stat` (see its header). Measured that way,
+    the switchtree build executes 1.6-1.7% fewer instructions than the plain
+    one on PhantomJS 1.9.2 and Node 0.10.48, and the same on Node 20.
+  * `JGRAFT_JS=/path/to/build.js prove` runs the whole suite against another
+    build (preprocessed, checked or minified) in place of `src/JGraft.js`.
 
 ## Legacy findings
 
