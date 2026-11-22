@@ -459,24 +459,45 @@ var masks= {v: 255, x: 255, b: 2, n: 4, i: 4, u: 4, s: 8, y: 16, o: 32, t: 24, z
    c: 34, h: 128, d: 64, e: 13, k: 30, g: 12, j: 12, f: 255, "$": 14, "!": 78, "@": 168, "?": 136};
 var expressions= {}, actions= {};
 (function() {
-   var segments= ("CAPv0*kTEMPv1*kSTASHv0*kCONSTv0*kEXv11pNODEv0*k"
-      + "ANYb1*mALLb1*mHASb12mvISb12mvNONEb1*mEXISTSb01pARRAYb0*iqSTRb01rNUMb02zzBOOLb00DATEb00"
-      + "CHARSb0*xWITHb3&mlvREPb03uiqSTARTb00ENDb00CANb0*qCANTb0*qSEQb0*qGROUPb1*xqLONGb0*q"
-      + "SHORTb0*qNEARb1*xq"
-      + "|CAPTUREc11mDATAv11xLOCALv1&v_vACTh11aVALh11vPATh0*qREGh0*r"
-      + "CASTBOOLb01$CASTNUMn01gCASTSTRs01!CASTDATEd01vLENGTHn01tPROPSy01oPROPVy01o"
-      + "MKOBJo1&wsvSLICEt12xtCONCATt1*tSPLITy12@sJOINs12@yNOTb1*bANDb1*bORb1*b"
-      + "CASEv2%mvvFAILf00CURPROPe00MAPy12vyREDUCEv34vlvyFILTERy12myLESSb12vvLESSEQb12vv"
-      + "ADDn0*xSUBn22nnMULn0*xDIVn22nnMODn22nnPOWn12nnLOGn12nnROUNDg02xg"
-      + "|JGRAFTv1*xaRAISEv23xsvATv1*paATSPLITv2*p@aMATCHv1*maIFv0%maaCOPYv2&vpMOVEv2&xx"
-      + "SPLICEv2*pxvWHILEv1*baCALLv1&plv").split("|"), starts= [-5, 40, -1], segment, table;
-   function add(all, name, ret, min, shape, cls) {
-      table[name]= table[starts[segment]]= {i: starts[segment]++, r: masks[ret], n: +min, s: shape, c: cls, f: ret == "f"};
+   function build_table(table, id, spec) {
+      spec.replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?]*)/g, function(all, name, ret, min, shape, cls) {
+         table[name]= table[id]= {
+            i: id++,
+            r: masks[ret],
+            n: +min,
+            s: shape,
+            c: cls,
+            f: ret == "f"
+         }
+     })
    }
-   for (segment= 0; segment < 3; segment++) {
-      table= segment > 1? actions : expressions;
-      segments[segment].replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?]*)/g, add);
-   }
+   build_table(actions, -1,
+      "JGRAFTv1*xa"  + "RAISEv23xsv"  + "ATv1*pa"      + "ATSPLITv2*p@a"
+    + "MATCHv1*ma"   + "IFv0%maa"     + "COPYv2&vp"    + "MOVEv2&xx"
+    + "SPLICEv2*pxv" + "WHILEv1*ba"   + "CALLv1&plv"
+   );
+   build_table(expressions, -5,
+      "CAPv0*k"      + "TEMPv1*k"     + "STASHv0*k"    + "CONSTv0*k"
+    + "EXv11p"       + "NODEv0*k"     + "ANYb1*m"      + "ALLb1*m"
+    + "HASb12mv"     + "ISb12mv"      + "NONEb1*m"     + "EXISTSb01p"
+    + "ARRAYb0*iq"   + "STRb01r"      + "NUMb02zz"     + "BOOLb00"
+    + "DATEb00"      + "CHARSb0*x"    + "WITHb3&mlv"   + "REPb03uiq"
+    + "STARTb00"     + "ENDb00"       + "CANb0*q"      + "CANTb0*q"
+    + "SEQb0*q"      + "GROUPb1*xq"   + "LONGb0*q"     + "SHORTb0*q"
+    + "NEARb1*xq"
+   );
+   build_table(expressions, 40,
+      "CAPTUREc11m"  + "DATAv11x"     + "LOCALv1&v_v"  + "ACTh11a"
+    + "VALh11v"      + "PATh0*q"      + "REGh0*r"      + "CASTBOOLb01$"
+    + "CASTNUMn01g"  + "CASTSTRs01!"  + "CASTDATEd01v" + "LENGTHn01t"
+    + "PROPSy01o"    + "PROPVy01o"    + "MKOBJo1&wsv"  + "SLICEt12xt"
+    + "CONCATt1*t"   + "SPLITy12@s"   + "JOINs12@y"    + "NOTb1*b"
+    + "ANDb1*b"      + "ORb1*b"       + "CASEv2%mvv"   + "FAILf00"
+    + "CURPROPe00"   + "MAPy12vy"     + "REDUCEv34vlvy"+ "FILTERy12my"
+    + "LESSb12vv"    + "LESSEQb12vv"  + "ADDn0*x"      + "SUBn22nn"
+    + "MULn0*x"      + "DIVn22nn"     + "MODn22nn"     + "POWn12nn"
+    + "LOGn12nn"     + "ROUNDg02xg"
+   );
 })();
 
 /* Look up the directive at the head of expr in the given table (expressions
