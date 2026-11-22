@@ -457,7 +457,7 @@ function put(ns, keyList, value, own, mode) {
  */
 var masks= {v: 255, x: 255, b: 2, n: 4, i: 4, u: 4, s: 8, y: 16, o: 32, t: 24, z: 5, w: 17,
    c: 34, h: 128, d: 64, e: 13, k: 30, g: 12, j: 12, f: 255, "$": 14, "!": 78, "@": 168, "?": 136};
-var table= {};
+var expressions= {}, actions= {};
 (function() {
    var segments= ("CAPv0*kTEMPv1*kSTASHv0*kCONSTv0*kEXv11pNODEv0*k"
       + "ANYb1*mALLb1*mHASb12mvISb12mvNONEb1*mEXISTSb01pARRAYb0*iqSTRb01rNUMb02zzBOOLb00DATEb00"
@@ -469,24 +469,23 @@ var table= {};
       + "CASEv2%mvvFAILf00CURPROPe00MAPy12vyREDUCEv34vlvyFILTERy12myLESSb12vvLESSEQb12vv"
       + "ADDn0*xSUBn22nnMULn0*xDIVn22nnMODn22nnPOWn12nnLOGn12nnROUNDg02xg"
       + "|JGRAFTv1*xaRAISEv23xsvATv1*paATSPLITv2*p@aMATCHv1*maIFv0%maaCOPYv2&vpMOVEv2&xx"
-      + "SPLICEv2*pxvWHILEv1*baCALLv1&plv").split("|"), starts= [-5, 40, -1], segment;
+      + "SPLICEv2*pxvWHILEv1*baCALLv1&plv").split("|"), starts= [-5, 40, -1], segment, table;
    function add(all, name, ret, min, shape, cls) {
-      var def= {i: starts[segment], r: masks[ret], n: +min, s: shape, c: cls, a: segment > 1, f: ret == "f"};
-      table[name]= table[(segment > 1? "a" : "e") + starts[segment]++]= def;
+      table[name]= table[starts[segment]]= {i: starts[segment]++, r: masks[ret], n: +min, s: shape, c: cls, f: ret == "f"};
    }
-   for (segment= 0; segment < 3; segment++) segments[segment].replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?]*)/g, add);
+   for (segment= 0; segment < 3; segment++) {
+      table= segment > 1? actions : expressions;
+      segments[segment].replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?]*)/g, add);
+   }
 })();
 
-/* Look up the directive at the head of e in the action or expression family. */
-function entry(expr, action) {
-   var op= expr[0], def;
-   if (isStr(op)) {
-      def= hasOwn.call(table, op) && /^[A-Z]/.test(op)? table[op] : 0;
-      if (def && def.a != !!action) def= 0;
-   }
-   else if (isInt(op)) def= table[(action? "a" : "e") + op];
-   if (!def) fail(INVALID, E_OPCODE);
-   return def;
+/* Look up the directive at the head of expr in the given table (expressions
+ * or actions), by name or by opcode.  A numeric string is not an opcode.
+ */
+function entry(expr, table) {
+   var op= expr[0];
+   if (!((isStr(op)? /^[A-Z]/.test(op) : isInt(op)) && hasOwn.call(table, op))) fail(INVALID, E_OPCODE);
+   return table[op];
 }
 
 /* Is the source a directive (an array that is not an escaped array)? */
@@ -499,7 +498,7 @@ function pre(source) {
    var type= typeOf(source), def;
    if (type != T_ARR) return type;
    if (escaped(source)) return T_ARR;
-   def= entry(source, 0);
+   def= entry(source, expressions);
    if (def.i > X_WITH && def.i < X_CAPTURE) fail(INVALID, E_CONTEXT);
    if (def.i == X_LOCAL) {
       if (sizeOf(source) < 2) fail(INVALID, E_ARGS);
@@ -522,13 +521,13 @@ function chk(source, argClass, seqOk) {
    if (argClass == "x") return;
    if (argClass == "a") {
       if (!isDirective) fail(INVALID, E_CONTEXT);
-      entry(source, 1);
+      entry(source, actions);
    }
    else if (argClass == "l" || argClass == "_") {
       if (!(type == T_STR || isInt(source) || (argClass == "_" && source === null))) fail(INVALID, E_SELECTOR);
    }
    else if (isDirective && (argClass == "m" || argClass == "q" || argClass == "r" || argClass == "p")) {
-      opcode= entry(source, 0).i;
+      opcode= entry(source, expressions).i;
       if (argClass == "m" && opcode > X_WITH && opcode < X_CAPTURE) fail(INVALID, E_CONTEXT);
       if (argClass == "p" && (opcode > X_NODE || opcode == X_EX)) fail(INVALID, E_CONTEXT);
    }
@@ -624,9 +623,9 @@ function pathOf(source, defaultNs, half) {
    var keyList= [], i, opcode= defaultNs;
    pathLit= 1;
    if (isArr(source)) {
-      opcode= entry(source, 0).i;
+      opcode= entry(source, expressions).i;
       if (opcode > X_NODE || opcode == X_EX || escaped(source)) fail(INVALID, E_CONTEXT);
-      check(source, entry(source, 0));
+      check(source, entry(source, expressions));
       for (i= 1; i < sizeOf(source); i++) selector(source[i], keyList, half && i == sizeOf(source) - 1);
    }
    else selector(source, keyList, half);
@@ -759,7 +758,7 @@ function matchValue(spec, value, literal) {
 
 /* A directive in match context. */
 function matchOp(expr) {
-   var savedDir= currentDir, def= entry(currentDir= expr, 0), opcode= def.i, length= sizeOf(expr), value= nodeVal, i, result, savedScope, savedIs, temp, type;
+   var savedDir= currentDir, def= entry(currentDir= expr, expressions), opcode= def.i, length= sizeOf(expr), value= nodeVal, i, result, savedScope, savedIs, temp, type;
    if (opcode < X_ANY || opcode > X_NEAR) {
       if (opcode == X_EX) {
          temp= macro(expr);
@@ -797,7 +796,7 @@ function matchOp(expr) {
       if (length > 2) {
          temp= av(expr, 2, "v");
          // a reference or function spec is evaluated against the original node
-         type= isDir(expr[1]) && ((i= entry(expr[1], 0).i) < X_ANY || i > X_NEAR) && (i != X_EX || macro(expr[1]).k == X_VAL);
+         type= isDir(expr[1]) && ((i= entry(expr[1], expressions).i) < X_ANY || i > X_NEAR) && (i != X_EX || macro(expr[1]).k == X_VAL);
          result= matchValue(type? val(expr[1]) : expr[1], temp, type);
       }
       else result= match(expr[1]);
@@ -873,7 +872,7 @@ function bind(expr, index) {
 /* Resolve the macro object an EX refers to. */
 function macro(expr) {
    var macroObj;
-   check(expr, entry(expr, 0));
+   check(expr, entry(expr, expressions));
    macroObj= fetch(pathOf(expr[1], X_CONST));
    if (!(macroObj instanceof Macro)) fail(RUNTIME, E_TYPE);
    use(1);
@@ -1074,7 +1073,7 @@ function prep(spec, tracked) {
       savedIs= isMode, savedPrefix= matcher.p, savedNear= matcher.q, savedOver= tempOver, i, value;
    use(2, 96, 1);
    if (type == T_ARR && !escaped(spec)) {
-      def= entry(spec, 0);
+      def= entry(spec, expressions);
       opcode= def.i;
       if (opcode == X_EX) {
          value= macro(spec);
@@ -1114,7 +1113,7 @@ function prep(spec, tracked) {
             node.mx= value[1];
          }
          else if (isNum(spec[2]) && spec[2] < -1) fail(INVALID, E_VALUE);
-         if (length > 3 && !(isDir(spec[3]) && entry(spec[3], 0).i == X_EXISTS && sizeOf(spec[3]) == 1)) {
+         if (length > 3 && !(isDir(spec[3]) && entry(spec[3], expressions).i == X_EXISTS && sizeOf(spec[3]) == 1)) {
             node.k= [prep(spec[3], 0)];
             node.run= !node.k[0].t && node.k[0].w == 1;
          }
@@ -1642,7 +1641,7 @@ function operand(expr, index, argClass) {
 function exec(expr) {
    var savedDir= currentDir, def, opcode, length= sizeOf(expr), result, i, value, temp, savedOver, savedNs, savedPath, savedVal, keyList;
    currentDir= expr;
-   def= entry(expr, 0);
+   def= entry(expr, expressions);
    opcode= def.i;
    enter();
    check(expr, def);
@@ -1901,7 +1900,7 @@ function charSet(expr, code) {
             value= chars(value);
             for (j= 0; j < sizeOf(value); j++) if (codeOf(value[j]) === code) result= include;
          }
-         else if (value instanceof Macro && value.k == X_REG && isDir(value.b) && entry(value.b, 0).i == X_CHARS) {
+         else if (value instanceof Macro && value.k == X_REG && isDir(value.b) && entry(value.b, expressions).i == X_CHARS) {
             if (charSet(value.b, code)) result= include;
          }
          else fail(RUNTIME, E_CONTEXT);
@@ -2699,7 +2698,7 @@ function act(action) {
    if (!isDir(action)) fail(INVALID, E_CONTEXT);
    savedDir= currentDir;
    currentDir= action;
-   def= entry(action, 1);
+   def= entry(action, actions);
    opcode= def.i;
    length= sizeOf(action);
    enter();
@@ -3086,7 +3085,7 @@ JGraft.prototype.apply= function(input, options) {
    rxMode= sink= matcher= special= currentDir= 0;
    try {
       use(1);
-      if (!isDir(this.graft) || entry(this.graft, 1).i != A_JGRAFT) fail(INVALID, E_CONTEXT);
+      if (!isDir(this.graft) || entry(this.graft, actions).i != A_JGRAFT) fail(INVALID, E_CONTEXT);
       act(this.graft);
       out= finish(root, options && options.clone);
    }

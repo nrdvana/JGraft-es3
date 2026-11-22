@@ -8,7 +8,7 @@ Agent-facing notes for the rewrite of `src/JGraft.js` against the current
 
 `src/JGraft.js` is a complete rewrite for spec `fd1717f`. All 3,207 conformance
 cases pass (`lazy` expectations) on PhantomJS 1.9.2, Node 0.10.48 and current
-Node, in both source and minified form. Minified size is 38,573 bytes (17,230
+Node, in both source and minified form. Minified size is 38,524 bytes (17,212
 gzipped) with the Terser command under [Engines and build](#engines-and-build),
 after one size pass (it was 43,737 before). The previous implementation is in Git history
 (`src/JGraft.js` before the rewrite).
@@ -46,7 +46,7 @@ Sections of `src/JGraft.js`, in file order:
 | Execution state | globals, `Failure`, `fail`, `use`, `enter` |
 | Values | `typeOf`, `owns`/`get`/`set`/`keys`, `chars`, `codeOf` |
 | Namespaces and ownership | `Ns`, `ownChild`, `shallow`, `copy`, `step`, `walk`, `explicit`, `put` |
-| Directive table | `table`, `entry`, `pre`, `chk`, `check`, `av`, `fault` |
+| Directive table | `expressions`, `actions`, `entry(expr, table)`, `pre`, `chk`, `check`, `av`, `fault` |
 | Value context, Paths | `val`, `selector`, `pathOf`, `readPath`, `fetch`, `target`, `sync` |
 | Matching single nodes | `attempt`, `match`, `matchValue`, `matchOp`, `bind`, `macro`, `tryMatch` |
 | Matching arrays and strings | interval helpers, `opts`, `prep`, `leafTest`, `hit`, `index`, `go`, `fold`, `inWith`, `one`, `note`, `trace`, `resolve`, `arrayMatch` |
@@ -461,6 +461,10 @@ Done in the first pass (bytes saved, minified):
     measurable slowdown on PhantomJS.
   * Redundant literal pre-checks removed from SLICE/SPLICE; MOVE's queue
     setup shared: 312.
+  * Separate `expressions` and `actions` tables, with the table passed to
+    `entry(expr, table)` instead of a flag and a key prefix: 49 (gzip 30).
+    The name check `/^[A-Z]/` stays so a numeric string cannot select an
+    opcode key.
 
 Naming: locals, parameters and module state use full names, which Terser
 mangles, so they cost nothing. Properties are not mangled, so the fields of
