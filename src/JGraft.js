@@ -1,4 +1,4 @@
-(function(global) {
+(function(global, undefined) {
 "use strict";
 
 /* Trusted built-ins, captured once.  Input objects can shadow any method
@@ -14,6 +14,25 @@ var hasOwn= Object.prototype.hasOwnProperty,
  */
 var NO_MATCH= 0, RUNTIME= 1, INVALID= 2, UNSUPPORTED= 3, RESOURCE= 4;
 var codeNames= ["NO_MATCH", "RUNTIME_ERROR", "INVALID_GRAFT", "UNSUPPORTED_GRAFT", "RESOURCE_LIMIT"];
+
+/* Error messages are pooled: with graftPath naming the directive, a short
+ * category is enough, and each distinct string costs its length only once.
+ */
+var E_FAIL= "FAIL",
+   E_PROTO= "__proto__ is not supported here",
+   E_ARGS= "wrong number of arguments",
+   E_OPTION= "invalid option",
+   E_CAPTURE= "duplicate capture name",
+   E_CONTEXT= "not valid in this context",
+   E_ROOT= "cannot write here",
+   E_PATH= "no such path",
+   E_SELECTOR= "invalid path selector",
+   E_MATH= "numeric result out of range",
+   E_DATE= "invalid date",
+   E_VERSION= "unsupported version",
+   E_TYPE= "wrong type",
+   E_VALUE= "invalid value",
+   E_OPCODE= "unknown directive";
 
 /* Type tags are single bits so a set of accepted types is one mask. */
 var T_NULL= 1, T_BOOL= 2, T_NUM= 4, T_STR= 8, T_ARR= 16, T_OBJ= 32, T_DATE= 64, T_MAC= 128;
@@ -44,21 +63,21 @@ var defaults= {mem: 67108864, ops: 4000000, new_obj: 1000000, depth: 200};
  * Scoping directives save what they change in locals and restore it; attempt()
  * restores the match-related part when it traps a RUNTIME_ERROR.
  */
-var ops, opsMax, mem, memMax, objs, objsMax, depth, depthMax, depthPeak;
-var nNs, nPath, nVal;        // current node: namespace, path cell from its root, cached value
-var cNs, sNs, tNs, pNs;      // CONST, STASH, TEMP and CAP namespaces
-var tOver;                   // chain of TEMP root overrides {k, v, u} from WITH/LOCAL/REDUCE
-var mIs;                     // true while "is" mode is in effect
-var mRx;                     // true while matching characters
-var sink;                    // captures being collected: array of [name, record], or 0
-var capBase;                 // path cell of the node where the current match began
-var lastLit;                 // was the operand most recently fetched by av() a literal?
-var logs;                    // RAISE records of the current attempt
-var forbidProto;             // reject "__proto__" keys with UNSUPPORTED_GRAFT
-var AM;                      // state of the array match in progress (see the matcher)
-var special;                 // a macro or date has been created during this attempt
-var at;                      // the directive being executed, for error reports
-var rm;                      // SPLIT element metadata of the last value, when it was a direct reference
+var ops, opsMax, mem, memMax, objects, objectsMax, depth, depthMax, depthPeak;
+var nodeNs, nodePath, nodeVal;       // current node: namespace, path cell from its root, cached value
+var constNs, stashNs, tempNs, capNs; // CONST, STASH, TEMP and CAP namespaces
+var tempOver;                        // chain of TEMP root overrides {k, v, u} from WITH/LOCAL/REDUCE
+var isMode;                          // true while "is" mode is in effect
+var rxMode;                          // true while matching characters
+var sink;                            // captures being collected: array of [name, record], or 0
+var capBase;                         // path cell of the node where the current match began
+var lastLit;                         // was the operand most recently fetched by av() a literal?
+var logs;                            // RAISE records of the current attempt
+var forbidProto;                     // reject "__proto__" keys with UNSUPPORTED_GRAFT
+var matcher;                         // state of the array match in progress (see the matcher)
+var special;                         // a macro or date has been created during this attempt
+var currentDir;                      // the directive being executed, for error reports
+var refMeta;                         // SPLIT element metadata of the last value, when it was a direct reference
 
 function Failure(code, message) {
    this.c= code;
@@ -70,10 +89,10 @@ function fail(code, message) {
 }
 
 /* Charge the resource counters before doing the work they describe. */
-function use(o, m, n) {
-   if ((ops+= o) > opsMax) fail(RESOURCE, "ops");
-   if (m && (mem+= m) > memMax) fail(RESOURCE, "mem");
-   if (n && (objs+= n) > objsMax) fail(RESOURCE, "new_obj");
+function use(opCount, bytes, created) {
+   if ((ops+= opCount) > opsMax) fail(RESOURCE, "ops");
+   if (bytes && (mem+= bytes) > memMax) fail(RESOURCE, "mem");
+   if (created && (objects+= created) > objectsMax) fail(RESOURCE, "new_obj");
 }
 
 function enter() {
@@ -91,77 +110,91 @@ function Macro(kind, body) {
    this.b= body;
 }
 
-function typeOf(v) {
-   var t= typeof v;
-   return v === null? T_NULL : t == "boolean"? T_BOOL : t == "number"? T_NUM : t == "string"? T_STR
-      : t != "object"? 0 : v instanceof Macro? T_MAC : v instanceof DateV? T_DATE
-      : (t= objectTag.call(v)) == "[object Array]"? T_ARR : t == "[object Date]"? T_DATE : T_OBJ;
+function typeOf(value) {
+   var type= typeof value;
+   return value === null? T_NULL : type == "boolean"? T_BOOL : type == "number"? T_NUM : type == "string"? T_STR
+      : type != "object"? 0 : value instanceof Macro? T_MAC : value instanceof DateV? T_DATE
+      : (type= objectTag.call(value)) == "[object Array]"? T_ARR : type == "[object Date]"? T_DATE : T_OBJ;
 }
 
-function isArr(v) {
-   return typeOf(v) == T_ARR;
+/* Small predicates; each use is shorter than a typeof comparison. */
+function isStr(value) {
+   return typeof value == "string";
+}
+
+function isNum(value) {
+   return typeof value == "number";
+}
+
+/* Length of an array or string. */
+function sizeOf(value) {
+   return value.length;
+}
+
+function isArr(value) {
+   return typeOf(value) == T_ARR;
 }
 
 /* An escaped array is an array whose only element is an array. */
-function escaped(v) {
-   return v.length == 1 && isArr(v[0]);
+function escaped(value) {
+   return sizeOf(value) == 1 && isArr(value[0]);
 }
 
-function isInt(v) {
-   return typeof v == "number" && isFinite(v) && Math.floor(v) == v;
+function isInt(value) {
+   return isNum(value) && isFinite(value) && Math.floor(value) == value;
 }
 
 /* Own-property access that never trusts the prototype chain. */
-function owns(o, k) {
-   if (k === "__proto__") {
-      if (forbidProto) fail(UNSUPPORTED, "__proto__ property");
-      return getDescriptor? !!getDescriptor(o, k) : false;
+function owns(object, key) {
+   if (key === "__proto__") {
+      if (forbidProto) fail(UNSUPPORTED, E_PROTO);
+      return getDescriptor? !!getDescriptor(object, key) : false;
    }
-   return hasOwn.call(o, k);
+   return hasOwn.call(object, key);
 }
 
-function get(o, k) {
-   return !owns(o, k)? undefined : k === "__proto__"? getDescriptor(o, k).value : o[k];
+function get(object, key) {
+   return !owns(object, key)? undefined : key === "__proto__"? getDescriptor(object, key).value : object[key];
 }
 
-function set(o, k, v) {
-   if (k === "__proto__") {
-      if (forbidProto || !defineProperty) fail(UNSUPPORTED, "__proto__ property");
+function set(object, key, value) {
+   if (key === "__proto__") {
+      if (forbidProto || !defineProperty) fail(UNSUPPORTED, E_PROTO);
       // some engines ignore a redefinition, so remove an existing property first
-      if (getDescriptor(o, k)) delete o[k];
-      defineProperty(o, k, {value: v, writable: true, enumerable: true, configurable: true});
+      if (getDescriptor(object, key)) delete object[key];
+      defineProperty(object, key, {value: value, writable: true, enumerable: true, configurable: true});
    }
-   else o[k]= v;
+   else object[key]= value;
 }
 
-function del(o, k) {
-   if (owns(o, k)) delete o[k];
+function del(object, key) {
+   if (owns(object, key)) delete object[key];
 }
 
 /* Own enumerable keys, in host order. */
-function keys(o) {
-   var r= [], k;
-   for (k in o) if (owns(o, k)) r.push(k);
-   use(r.length);
-   return r;
+function keys(object) {
+   var result= [], key;
+   for (key in object) if (owns(object, key)) result.push(key);
+   use(sizeOf(result));
+   return result;
 }
 
 /* Strings are sequences of code points; a lone surrogate is one element. */
 var surrogate= /[\ud800-\udfff]/, codePoints= /[\ud800-\udbff][\udc00-\udfff]|[\s\S]/g;
 
-function chars(s) {
-   use(s.length, s.length * 8, 1);
-   return s.match(codePoints) || [];
+function chars(str) {
+   use(sizeOf(str), sizeOf(str) * 8, 1);
+   return str.match(codePoints) || [];
 }
 
-function strLen(s) {
-   return surrogate.test(s)? chars(s).length : s.length;
+function strLen(str) {
+   return surrogate.test(str)? chars(str).length : sizeOf(str);
 }
 
 /* Code point of a one-character string. */
-function codeOf(c) {
-   var a= c.charCodeAt(0);
-   return c.length > 1? (a - 0xD800) * 0x400 + c.charCodeAt(1) + 0x2400 : a;
+function codeOf(character) {
+   var unit= character.charCodeAt(0);
+   return sizeOf(character) > 1? (unit - 0xD800) * 0x400 + character.charCodeAt(1) + 0x2400 : unit;
 }
 
 /* ---------------------------------------------------------------------------
@@ -172,77 +205,77 @@ function codeOf(c) {
  * place), undefined (shared with the caller), or {a, c}: this container is
  * ours, "c" lists children by "$"+key and "a" is the answer for the rest.
  */
-function Ns(v, kind, own) {
-   this.v= v;
+function Ns(value, kind, own) {
+   this.v= value;
    this.k= kind;
    this.o= own;
 }
 
-function ownChild(o, k) {
-   return o === true || (o && (hasOwn.call(o.c, k= "$" + k)? o.c[k] : o.a || undefined));
+function ownChild(own, key) {
+   return own === true || (own && (hasOwn.call(own.c, key= "$" + key)? own.c[key] : own.a || undefined));
 }
 
 /* Shallow copy of a container we are about to modify. */
-function shallow(v) {
-   var r, i, ks;
-   if (isArr(v)) {
-      use(v.length, v.length * 8 + 32, 1);
-      r= v.slice(0);
-      if (v[META]) r[META]= cloneMeta(v[META]);
+function shallow(value) {
+   var result, i, keyList;
+   if (isArr(value)) {
+      use(sizeOf(value), sizeOf(value) * 8 + 32, 1);
+      result= value.slice(0);
+      if (value[META]) result[META]= cloneMeta(value[META]);
    }
    else {
-      ks= keys(v);
-      use(ks.length, ks.length * 16 + 32, 1);
-      r= {};
-      for (i= 0; i < ks.length; i++) set(r, ks[i], get(v, ks[i]));
+      keyList= keys(value);
+      use(sizeOf(keyList), sizeOf(keyList) * 16 + 32, 1);
+      result= {};
+      for (i= 0; i < sizeOf(keyList); i++) set(result, keyList[i], get(value, keyList[i]));
    }
-   return r;
+   return result;
 }
 
 /* Deep copy for storing a value.  The result shares nothing, so its ownership
  * node is simply true.  With "out" set (the destination is the input tree)
  * dates are exported and macros are refused.
  */
-function copy(v, out) {
-   var t= typeOf(v), r, i, ks;
-   if (t == T_ARR) {
+function copy(value, forData) {
+   var type= typeOf(value), result, i, keyList;
+   if (type == T_ARR) {
       enter();
-      use(v.length + 1, v.length * 8 + 32, 1);
-      r= [];
-      for (i= 0; i < v.length; i++) r[i]= copy(elem(v, i), out);
-      if (v[META]) r[META]= cloneMeta(v[META]);
+      use(sizeOf(value) + 1, sizeOf(value) * 8 + 32, 1);
+      result= [];
+      for (i= 0; i < sizeOf(value); i++) result[i]= copy(elem(value, i), forData);
+      if (value[META]) result[META]= cloneMeta(value[META]);
       depth--;
    }
-   else if (t == T_OBJ) {
+   else if (type == T_OBJ) {
       enter();
-      ks= keys(v);
-      use(ks.length + 1, ks.length * 16 + 32, 1);
-      r= {};
-      for (i= 0; i < ks.length; i++) set(r, ks[i], copy(get(v, ks[i]), out));
+      keyList= keys(value);
+      use(sizeOf(keyList) + 1, sizeOf(keyList) * 16 + 32, 1);
+      result= {};
+      for (i= 0; i < sizeOf(keyList); i++) set(result, keyList[i], copy(get(value, keyList[i]), forData));
       depth--;
    }
-   else if (t == T_STR) {
-      use(1, v.length * 2);
-      r= v;
+   else if (type == T_STR) {
+      use(1, sizeOf(value) * 2);
+      result= value;
    }
-   else if (out && t == T_MAC) fail(RUNTIME, "Macro objects cannot be stored in the data tree");
-   else r= out && t == T_DATE? exportDate(v) : v;
-   return r;
+   else if (forData && type == T_MAC) fail(RUNTIME, E_CONTEXT);
+   else result= forData && type == T_DATE? exportDate(value) : value;
+   return result;
 }
 
 /* Path cells form a linked list from the current node back to its namespace
  * root, so entering and leaving a child is one assignment.
  */
-function cellKeys(c) {
-   var r= [];
-   for (; c; c= c.u) r.unshift(c.k);
-   return r;
+function cellKeys(cell) {
+   var result= [];
+   for (; cell; cell= cell.u) result.unshift(cell.k);
+   return result;
 }
 
 /* Read element i of an array, refusing one that a MOVE has queued for deletion. */
-function elem(a, i) {
-   if (gone(a, i)) fail(RUNTIME, "Array element is pending deletion");
-   return a[i];
+function elem(array, index) {
+   if (gone(array, index)) fail(RUNTIME, E_PATH);
+   return array[index];
 }
 
 /* Array metadata lives in one expando property on arrays the library owns:
@@ -251,160 +284,160 @@ function elem(a, i) {
  */
 var META= "\u0000jg";
 
-function gone(a, i) {
-   return isArr(a) && a[META] && a[META].d && a[META].d[i];
+function gone(array, index) {
+   return isArr(array) && array[META] && array[META].d && array[META].d[index];
 }
 
-function revive(a, i) {
-   if (gone(a, i)) delete a[META].d[i];
+function revive(array, index) {
+   if (gone(array, index)) delete array[META].d[index];
 }
 
 /* Resolve one selector against a container for reading.  Returns the child
  * value, or undefined when there is none.  The resolved selector is left in
  * stepKey; stepGone is set when the element exists but is pending deletion.
  */
-var stepKey, stepGone, stepArr;
-function step(v, k) {
-   var t= typeOf(v);
+var stepKey, stepGone, stepArray;
+function step(value, key) {
+   var type= typeOf(value);
    stepGone= 0;
-   stepKey= k;
-   stepArr= t == T_ARR? v : 0;
-   if (t == T_ARR) {
-      if (typeof k != "number") return;
-      if (k < 0) stepKey= k+= v.length;
-      if (k < 0 || k >= v.length) return;
-      if (gone(v, k)) {
+   stepKey= key;
+   stepArray= type == T_ARR? value : 0;
+   if (type == T_ARR) {
+      if (!isNum(key)) return;
+      if (key < 0) stepKey= key+= sizeOf(value);
+      if (key < 0 || key >= sizeOf(value)) return;
+      if (gone(value, key)) {
          stepGone= 1;
          return;
       }
-      return v[k];
+      return value[key];
    }
-   if (t == T_OBJ) return typeof k == "string"? get(v, k) : undefined;
-   if (t == T_DATE) return typeof k == "string"? dateField(v, k) : undefined;
+   if (type == T_OBJ) return isStr(key)? get(value, key) : undefined;
+   if (type == T_DATE) return isStr(key)? dateField(value, key) : undefined;
 }
 
-/* Follow keys from v.  Returns undefined when the path does not exist.  With
+/* Follow keyList from value.  Returns undefined when the path does not exist.  With
  * "cells" given as a starting cell, leaves the final cell in walkCell.
  */
 var walkCell, walkGone;
-function walk(v, ks, cell) {
+function walk(value, keyList, cell) {
    var i;
-   use(ks.length);
-   walkGone= stepArr= 0;
-   for (i= 0; i < ks.length && v !== undefined; i++) {
-      v= step(v, ks[i]);
+   use(sizeOf(keyList));
+   walkGone= stepArray= 0;
+   for (i= 0; i < sizeOf(keyList) && value !== undefined; i++) {
+      value= step(value, keyList[i]);
       cell= {u: cell, k: stepKey};
-      if (stepGone && i == ks.length - 1) walkGone= 1;
+      if (stepGone && i == sizeOf(keyList) - 1) walkGone= 1;
    }
    walkCell= cell;
-   return i < ks.length? undefined : v;
+   return i < sizeOf(keyList)? undefined : value;
 }
 
 /* Make the ownership nodes along a path explicit, so a child that is not
  * wholly ours can be recorded beneath a subtree that was.
  */
-function explicit(ns, ks) {
-   var o= ns, f= "o", i, n;
-   for (i= 0; i <= ks.length; i++) {
-      n= f == "o"? o.o : o.c[f];
-      if (n === true) n= f == "o"? (o.o= {a: true, c: {}}) : (o.c[f]= {a: true, c: {}});
-      if (!n || i == ks.length) return;
-      o= n;
-      f= "$" + (i || !ns.k || typeof ks[0] != "number"? ks[i] : String(ks[i]));
-      if (!hasOwn.call(o.c, f)) {
-         if (!o.a) return;
-         o.c[f]= true;
+function explicit(ns, keyList) {
+   var holder= ns, field= "o", i, node;
+   for (i= 0; i <= sizeOf(keyList); i++) {
+      node= field == "o"? holder.o : holder.c[field];
+      if (node === true) node= field == "o"? (holder.o= {a: true, c: {}}) : (holder.c[field]= {a: true, c: {}});
+      if (!node || i == sizeOf(keyList)) return;
+      holder= node;
+      field= "$" + (i || !ns.k || !isNum(keyList[0])? keyList[i] : String(keyList[i]));
+      if (!hasOwn.call(holder.c, field)) {
+         if (!holder.a) return;
+         holder.c[field]= true;
       }
    }
 }
 
-/* Assign value v, with ownership node o, at a path below a namespace root.
+/* Assign value, with ownership node own, at a path below a namespace root.
  * Containers on the way are created when missing and cloned when shared.
  * mode 0 assigns; mode 1 returns the container and leaves the resolved final
  * selector in stepKey without assigning (used by MOVE and SPLICE).
  */
-var putArr, putApp, putRev;
-function put(ns, ks, v, o, mode) {
-   var n= ks.length, i, hold= ns, hk= "v", cur= ns.v, co= ns.o, po, pk, k, t;
-   use(n + 1);
-   putArr= 0;
-   if (!n) {
-      if (ns.k) fail(RUNTIME, "Cannot replace the root of this namespace");
-      ns.v= v;
-      ns.o= o;
+var putArray, putAppended, putRevived;
+function put(ns, keyList, value, own, mode) {
+   var count= sizeOf(keyList), i, holder= ns, holderKey= "v", current= ns.v, currentOwn= ns.o, parentOwn, parentKey, key, type;
+   use(count + 1);
+   putArray= 0;
+   if (!count) {
+      if (ns.k) fail(RUNTIME, E_ROOT);
+      ns.v= value;
+      ns.o= own;
       return;
    }
-   if (o !== true) explicit(ns, ks);
-   co= ns.o;
-   for (i= 0; i < n; i++) {
-      k= ks[i];
-      if (!i && ns.k && typeof k == "number") k= String(k);
-      if (cur === undefined || (hold !== ns && gone(hold, hk))) {
+   if (own !== true) explicit(ns, keyList);
+   currentOwn= ns.o;
+   for (i= 0; i < count; i++) {
+      key= keyList[i];
+      if (!i && ns.k && isNum(key)) key= String(key);
+      if (current === undefined || (holder !== ns && gone(holder, holderKey))) {
          // auto-vivify; a slot pending deletion counts as empty and is revived
-         if (hold !== ns) revive(hold, hk);
+         if (holder !== ns) revive(holder, holderKey);
          use(1, 32, 1);
-         cur= typeof k == "string"? {} : [];
+         current= isStr(key)? {} : [];
          // a new container is wholly ours unless a shared value is going inside it
-         co= o === true || {a: true, c: {}};
-         if (hold === ns) {
-            ns.v= cur;
-            ns.o= co;
+         currentOwn= own === true || {a: true, c: {}};
+         if (holder === ns) {
+            ns.v= current;
+            ns.o= currentOwn;
          }
          else {
-            set(hold, hk, cur);
-            if (po) po.c[pk]= co;
+            set(holder, holderKey, current);
+            if (parentOwn) parentOwn.c[parentKey]= currentOwn;
          }
       }
-      else if (!(typeOf(cur) & (T_ARR | T_OBJ))) fail(RUNTIME, "Path does not match the data");
-      else if (!co) {
-         cur= shallow(cur);
-         co= {a: false, c: {}};
-         if (hold === ns) {
-            ns.v= cur;
-            ns.o= co;
+      else if (!(typeOf(current) & (T_ARR | T_OBJ))) fail(RUNTIME, E_PATH);
+      else if (!currentOwn) {
+         current= shallow(current);
+         currentOwn= {a: false, c: {}};
+         if (holder === ns) {
+            ns.v= current;
+            ns.o= currentOwn;
          }
          else {
-            set(hold, hk, cur);
-            po.c[pk]= co;
+            set(holder, holderKey, current);
+            parentOwn.c[parentKey]= currentOwn;
          }
       }
-      t= typeOf(cur);
-      if (i == n - 1 && mode) {
-         stepKey= k;
-         return cur;
+      type= typeOf(current);
+      if (i == count - 1 && mode) {
+         stepKey= key;
+         return current;
       }
-      if (t == T_ARR) {
-         if (k === false) k= cur.length;
-         if (typeof k != "number") fail(RUNTIME, "Array selector must be an integer");
-         if (k < 0) k+= cur.length;
-         if (!isInt(k) || k < 0 || k > cur.length) fail(RUNTIME, "Array index out of range");
+      if (type == T_ARR) {
+         if (key === false) key= sizeOf(current);
+         if (!isNum(key)) fail(RUNTIME, E_PATH);
+         if (key < 0) key+= sizeOf(current);
+         if (!isInt(key) || key < 0 || key > sizeOf(current)) fail(RUNTIME, E_PATH);
       }
-      else if (t != T_OBJ || typeof k != "string") fail(RUNTIME, "Path does not match the data");
-      if (i == n - 1) {
-         putArr= putApp= putRev= 0;
-         if (t == T_ARR) {
-            putArr= cur;
-            if (k == cur.length) {
+      else if (type != T_OBJ || !isStr(key)) fail(RUNTIME, E_PATH);
+      if (i == count - 1) {
+         putArray= putAppended= putRevived= 0;
+         if (type == T_ARR) {
+            putArray= current;
+            if (key == sizeOf(current)) {
                use(1, 8);
-               putApp= 1;
+               putAppended= 1;
             }
-            if (gone(cur, k)) putRev= 1;
-            revive(cur, k);
+            if (gone(current, key)) putRevived= 1;
+            revive(current, key);
          }
-         stepKey= k;
-         set(cur, k, v);
-         if (co !== true) co.c["$" + k]= o;
+         stepKey= key;
+         set(current, key, value);
+         if (currentOwn !== true) currentOwn.c["$" + key]= own;
          return;
       }
-      hold= cur;
-      hk= k;
-      cur= t == T_ARR? cur[k] : get(cur, k);
-      if (co === true) po= 0;
+      holder= current;
+      holderKey= key;
+      current= type == T_ARR? current[key] : get(current, key);
+      if (currentOwn === true) parentOwn= 0;
       else {
-         po= co;
-         pk= "$" + k;
+         parentOwn= currentOwn;
+         parentKey= "$" + key;
       }
-      co= ownChild(co, k);
+      currentOwn= ownChild(currentOwn, key);
    }
 }
 
@@ -426,7 +459,7 @@ var masks= {v: 255, x: 255, b: 2, n: 4, i: 4, u: 4, s: 8, y: 16, o: 32, t: 24, z
    c: 34, h: 128, d: 64, e: 13, k: 30, g: 12, j: 12, f: 255, "$": 14, "!": 78, "@": 168, "?": 136};
 var table= {};
 (function() {
-   var segs= ("CAPv0*kTEMPv1*kSTASHv0*kCONSTv0*kEXv11pNODEv0*k"
+   var segments= ("CAPv0*kTEMPv1*kSTASHv0*kCONSTv0*kEXv11pNODEv0*k"
       + "ANYb1*mALLb1*mHASb12mvISb12mvNONEb1*mEXISTSb01pARRAYb0*iqSTRb01rNUMb02zzBOOLb00DATEb00"
       + "CHARSb0*xWITHb3&mlvREPb03uiqSTARTb00ENDb00CANb0*qCANTb0*qSEQb0*qGROUPb1*xqLONGb0*q"
       + "SHORTb0*qNEARb1*xq"
@@ -436,439 +469,439 @@ var table= {};
       + "CASEv2%mvvFAILf00CURPROPe00MAPy12vyREDUCEv34vlvyFILTERy12myLESSb12vvLESSEQb12vv"
       + "ADDn0*xSUBn22nnMULn0*xDIVn22nnMODn22nnPOWn12nnLOGn12nnROUNDg02xg"
       + "|JGRAFTv1*xaRAISEv23xsvATv1*paATSPLITv2*p@aMATCHv1*maIFv0%maaCOPYv2&vpMOVEv2&xx"
-      + "SPLICEv2*pxvWHILEv1*baCALLv1&plv").split("|"), starts= [-5, 40, -1], s;
+      + "SPLICEv2*pxvWHILEv1*baCALLv1&plv").split("|"), starts= [-5, 40, -1], segment;
    function add(all, name, ret, min, shape, cls) {
-      var e= {i: starts[s], r: masks[ret], n: +min, s: shape, c: cls, a: s > 1, f: ret == "f"};
-      table[name]= table[(s > 1? "a" : "e") + starts[s]++]= e;
+      var def= {i: starts[segment], r: masks[ret], n: +min, s: shape, c: cls, a: segment > 1, f: ret == "f"};
+      table[name]= table[(segment > 1? "a" : "e") + starts[segment]++]= def;
    }
-   for (s= 0; s < 3; s++) segs[s].replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?]*)/g, add);
+   for (segment= 0; segment < 3; segment++) segments[segment].replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?]*)/g, add);
 })();
 
 /* Look up the directive at the head of e in the action or expression family. */
-function entry(e, action) {
-   var op= e[0], ent;
-   if (typeof op == "string") {
-      ent= hasOwn.call(table, op) && /^[A-Z]/.test(op)? table[op] : 0;
-      if (ent && ent.a != !!action) ent= 0;
+function entry(expr, action) {
+   var op= expr[0], def;
+   if (isStr(op)) {
+      def= hasOwn.call(table, op) && /^[A-Z]/.test(op)? table[op] : 0;
+      if (def && def.a != !!action) def= 0;
    }
-   else if (isInt(op)) ent= table[(action? "a" : "e") + op];
-   if (!ent) fail(INVALID, e.length? "Unknown " + (action? "action" : "expression") : "Empty directive");
-   return ent;
+   else if (isInt(op)) def= table[(action? "a" : "e") + op];
+   if (!def) fail(INVALID, E_OPCODE);
+   return def;
 }
 
 /* Is the source a directive (an array that is not an escaped array)? */
-function isDir(s) {
-   return isArr(s) && !escaped(s);
+function isDir(source) {
+   return isArr(source) && !escaped(source);
 }
 
 /* Pre-evaluation type mask of a value-context source. */
-function pre(s) {
-   var t= typeOf(s), ent;
-   if (t != T_ARR) return t;
-   if (escaped(s)) return T_ARR;
-   ent= entry(s, 0);
-   if (ent.i > X_WITH && ent.i < X_CAPTURE) fail(INVALID, "Sequence test where a single node is expected");
-   if (ent.i == X_LOCAL) {
-      if (s.length < 2) fail(INVALID, "LOCAL requires an expression");
-      return pre(s[1]);
+function pre(source) {
+   var type= typeOf(source), def;
+   if (type != T_ARR) return type;
+   if (escaped(source)) return T_ARR;
+   def= entry(source, 0);
+   if (def.i > X_WITH && def.i < X_CAPTURE) fail(INVALID, E_CONTEXT);
+   if (def.i == X_LOCAL) {
+      if (sizeOf(source) < 2) fail(INVALID, E_ARGS);
+      return pre(source[1]);
    }
-   return ent.r;
+   return def.r;
 }
 
 /* Static check of one argument source against its class.  Nothing is
  * evaluated; only the opcode of a directive argument is inspected.
  */
-function okVal(v, ch) {
-   return (typeOf(v) & masks[ch]) && (typeof v != "number" || !(ch == "i" || ch == "u" || ch == "j")
-      || (isInt(v) && (ch != "u" || v >= 0)));
+function okVal(value, argClass) {
+   return (typeOf(value) & masks[argClass]) && (!isNum(value) || !(argClass == "i" || argClass == "u" || argClass == "j")
+      || (isInt(value) && (argClass != "u" || value >= 0)));
 }
 
-function chk(s, ch, sq) {
-   var t= typeOf(s), dir= t == T_ARR && !escaped(s), id;
-   if (sq && ch == "m") ch= "q";
-   if (ch == "x") return;
-   if (ch == "a") {
-      if (!dir) fail(INVALID, "Expected an action");
-      entry(s, 1);
+function chk(source, argClass, seqOk) {
+   var type= typeOf(source), isDirective= type == T_ARR && !escaped(source), opcode;
+   if (seqOk && argClass == "m") argClass= "q";
+   if (argClass == "x") return;
+   if (argClass == "a") {
+      if (!isDirective) fail(INVALID, E_CONTEXT);
+      entry(source, 1);
    }
-   else if (ch == "l" || ch == "_") {
-      if (!(t == T_STR || isInt(s) || (ch == "_" && s === null))) fail(INVALID, "Expected a literal name");
+   else if (argClass == "l" || argClass == "_") {
+      if (!(type == T_STR || isInt(source) || (argClass == "_" && source === null))) fail(INVALID, E_SELECTOR);
    }
-   else if (dir && (ch == "m" || ch == "q" || ch == "r" || ch == "p")) {
-      id= entry(s, 0).i;
-      if (ch == "m" && id > X_WITH && id < X_CAPTURE) fail(INVALID, "Sequence test where a single node is expected");
-      if (ch == "p" && (id > X_NODE || id == X_EX)) fail(INVALID, "Expected a reference expression");
+   else if (isDirective && (argClass == "m" || argClass == "q" || argClass == "r" || argClass == "p")) {
+      opcode= entry(source, 0).i;
+      if (argClass == "m" && opcode > X_WITH && opcode < X_CAPTURE) fail(INVALID, E_CONTEXT);
+      if (argClass == "p" && (opcode > X_NODE || opcode == X_EX)) fail(INVALID, E_CONTEXT);
    }
-   else if (ch == "m" || ch == "q") return;
-   else if (ch == "r") {
-      if (!(t == T_STR || (isInt(s) && s >= 0))) fail(INVALID, "Invalid literal in regex context");
+   else if (argClass == "m" || argClass == "q") return;
+   else if (argClass == "r") {
+      if (!(type == T_STR || (isInt(source) && source >= 0))) fail(INVALID, E_CONTEXT);
    }
-   else if (ch == "p" || (ch == "k" && t != T_ARR)) {
-      if (!(t == T_STR || s === false || (t == T_NUM && isFinite(s) && isInt(s * 2)))) fail(INVALID, "Invalid path selector");
+   else if (argClass == "p" || (argClass == "k" && type != T_ARR)) {
+      if (!(type == T_STR || source === false || (type == T_NUM && isFinite(source) && isInt(source * 2)))) fail(INVALID, E_SELECTOR);
    }
    else {
-      if (!(pre(s) & masks[ch])) fail(INVALID, "Argument type can never be valid");
-      if (!dir && !okVal(t == T_OBJ? {} : t == T_ARR? [] : s, ch)) fail(INVALID, "Literal argument is outside its domain");
+      if (!(pre(source) & masks[argClass])) fail(INVALID, E_TYPE);
+      if (!isDirective && !okVal(type == T_OBJ? {} : type == T_ARR? [] : source, argClass)) fail(INVALID, E_VALUE);
    }
 }
 
 /* The up-front check of a directive: arity, then each argument's class. */
-function check(e, ent, sq) {
-   var n= e.length - 1, c= ent.c, L= c.length, sh= ent.s, i;
-   if (n < ent.n || (sh == "&"? (n - L) % 2 : sh != "%" && sh != "*" && n > +sh))
-      fail(INVALID, "Wrong number of arguments");
-   for (i= 0; i < n; i++)
-      chk(e[i + 1], sh == "&"? c.charAt(i < L - 2? i : L - 2 + (i - L + 2) % 2)
-         : sh == "%"? c.charAt(i == n - 1 && n % 2? 2 : i % 2) : c.charAt(i < L? i : L - 1), sq);
+function check(expr, def, seqOk) {
+   var argCount= sizeOf(expr) - 1, classes= def.c, classCount= sizeOf(classes), shape= def.s, i;
+   if (argCount < def.n || (shape == "&"? (argCount - classCount) % 2 : shape != "%" && shape != "*" && argCount > +shape))
+      fail(INVALID, E_ARGS);
+   for (i= 0; i < argCount; i++)
+      chk(expr[i + 1], shape == "&"? classes.charAt(i < classCount - 2? i : classCount - 2 + (i - classCount + 2) % 2)
+         : shape == "%"? classes.charAt(i == argCount - 1 && argCount % 2? 2 : i % 2) : classes.charAt(i < classCount? i : classCount - 1), seqOk);
 }
 
 /* Evaluate argument i in value context and check the result against a class.
  * A mismatch here is always RUNTIME_ERROR: literals were checked up front.
  */
-function av(e, i, ch) {
-   var s= e[i], v= val(s);
-   lastLit= !(typeOf(s) & (T_ARR | T_OBJ));
-   if (!okVal(v, ch)) fail(RUNTIME, "Argument has the wrong type");
-   return v;
+function av(expr, index, argClass) {
+   var source= expr[index], value= val(source);
+   lastLit= !(typeOf(source) & (T_ARR | T_OBJ));
+   if (!okVal(value, argClass)) fail(RUNTIME, E_TYPE);
+   return value;
 }
 
 /* Fail for a bad operand: INVALID_GRAFT when it was literal, else RUNTIME_ERROR. */
-function fault(message, lit) {
-   fail((lit === undefined? lastLit : lit)? INVALID : RUNTIME, message);
+function fault(message, literal) {
+   fail((literal === undefined? lastLit : literal)? INVALID : RUNTIME, message);
 }
 
 /* ---------------------------------------------------------------------------
  * Value context
  */
-function val(s) {
-   var t= typeOf(s), r, i, ks, ms, any;
-   if (t == T_ARR) {
-      if (!escaped(s)) return exec(s);
-      s= s[0];
-      use(s.length + 1, s.length * 8 + 32, 1);
-      r= [];
-      ms= [];
-      for (i= 0; i < s.length; i++) {
-         r[i]= val(s[i]);
-         if ((ms[i]= rm)) any= 1;
+function val(source) {
+   var type= typeOf(source), result, i, keyList, metaList, anyMeta;
+   if (type == T_ARR) {
+      if (!escaped(source)) return exec(source);
+      source= source[0];
+      use(sizeOf(source) + 1, sizeOf(source) * 8 + 32, 1);
+      result= [];
+      metaList= [];
+      for (i= 0; i < sizeOf(source); i++) {
+         result[i]= val(source[i]);
+         if ((metaList[i]= refMeta)) anyMeta= 1;
       }
-      if (any) setMetas(r, ms);
-      rm= 0;
-      return r;
+      if (anyMeta) setMetas(result, metaList);
+      refMeta= 0;
+      return result;
    }
-   rm= 0;
-   if (t == T_OBJ) {
-      ks= keys(s);
-      use(1, ks.length * 16 + 32, 1);
-      r= {};
-      for (i= 0; i < ks.length; i++) set(r, ks[i], val(get(s, ks[i])));
-      rm= 0;
-      return r;
+   refMeta= 0;
+   if (type == T_OBJ) {
+      keyList= keys(source);
+      use(1, sizeOf(keyList) * 16 + 32, 1);
+      result= {};
+      for (i= 0; i < sizeOf(keyList); i++) set(result, keyList[i], val(get(source, keyList[i])));
+      refMeta= 0;
+      return result;
    }
-   return s;
+   return source;
 }
 
 /* ---------------------------------------------------------------------------
  * Paths
  */
 
-/* Append the selector(s) produced by one path argument to ks. */
+/* Append the selector(s) produced by one path argument to keyList. */
 var pathLit;
-function selector(s, ks, half) {
-   var lit= !(typeOf(s) & (T_ARR | T_OBJ)), v= lit? s : val(s), i, list= isArr(v)? v : [v];
-   if (!lit) pathLit= 0;
-   for (i= 0; i < list.length; i++) {
-      v= list[i];
-      if (!(typeof v == "string" || v === false || (typeof v == "number" && isFinite(v)
-            && (Math.floor(v) == v || (half && Math.floor(v * 2) == v * 2)))))
-         fault("Invalid path selector", lit);
-      ks.push(v);
+function selector(source, keyList, half) {
+   var literal= !(typeOf(source) & (T_ARR | T_OBJ)), value= literal? source : val(source), i, list= isArr(value)? value : [value];
+   if (!literal) pathLit= 0;
+   for (i= 0; i < sizeOf(list); i++) {
+      value= list[i];
+      if (!(isStr(value) || value === false || (isNum(value) && isFinite(value)
+            && (Math.floor(value) == value || (half && Math.floor(value * 2) == value * 2)))))
+         fault(E_SELECTOR, literal);
+      keyList.push(value);
    }
 }
 
 /* Resolve a path-context source to {i: namespace opcode, k: selectors}. */
-function pathOf(s, dflt, half) {
-   var ks= [], i, id= dflt;
+function pathOf(source, defaultNs, half) {
+   var keyList= [], i, opcode= defaultNs;
    pathLit= 1;
-   if (isArr(s)) {
-      id= entry(s, 0).i;
-      if (id > X_NODE || id == X_EX || escaped(s)) fail(INVALID, "Expected a reference expression");
-      check(s, entry(s, 0));
-      for (i= 1; i < s.length; i++) selector(s[i], ks, half && i == s.length - 1);
+   if (isArr(source)) {
+      opcode= entry(source, 0).i;
+      if (opcode > X_NODE || opcode == X_EX || escaped(source)) fail(INVALID, E_CONTEXT);
+      check(source, entry(source, 0));
+      for (i= 1; i < sizeOf(source); i++) selector(source[i], keyList, half && i == sizeOf(source) - 1);
    }
-   else selector(s, ks, half);
-   return {i: id, k: ks, lit: pathLit};
+   else selector(source, keyList, half);
+   return {i: opcode, k: keyList, lit: pathLit};
 }
 
-function nsOf(id) {
-   return id == X_CAP? pNs : id == X_TEMP? tNs : id == X_STASH? sNs : id == X_CONST? cNs : nNs;
+function nsOf(opcode) {
+   return opcode == X_CAP? capNs : opcode == X_TEMP? tempNs : opcode == X_STASH? stashNs : opcode == X_CONST? constNs : nodeNs;
 }
 
 /* Read a resolved path.  Returns undefined when it does not exist; walkGone
  * then says whether the final element exists but is pending deletion.
  */
-function readPath(p) {
-   var ks= p.k, v, o;
-   if (p.i == X_NODE) return walk(nVal, ks, nPath);
-   if (ks.length && typeof ks[0] == "number") {
-      if (!isInt(ks[0])) return;
-      ks= ks.slice(0);
-      ks[0]= String(ks[0]);
+function readPath(path) {
+   var keyList= path.k, value, over;
+   if (path.i == X_NODE) return walk(nodeVal, keyList, nodePath);
+   if (sizeOf(keyList) && isNum(keyList[0])) {
+      if (!isInt(keyList[0])) return;
+      keyList= keyList.slice(0);
+      keyList[0]= String(keyList[0]);
    }
-   if (p.i == X_TEMP) {
-      if (!ks.length) fail(RUNTIME, "The TEMP namespace root cannot be referenced");
-      for (o= tOver; o; o= o.u)
-         if (o.k === ks[0]) {
-            if (o.v instanceof Failure) throw o.v;
-            return walk(o.v, ks.slice(1));
+   if (path.i == X_TEMP) {
+      if (!sizeOf(keyList)) fail(RUNTIME, E_ROOT);
+      for (over= tempOver; over; over= over.u)
+         if (over.k === keyList[0]) {
+            if (over.v instanceof Failure) throw over.v;
+            return walk(over.v, keyList.slice(1));
          }
    }
-   return walk(nsOf(p.i).v, ks);
+   return walk(nsOf(path.i).v, keyList);
 }
 
 /* Read a path that must exist. */
-function fetch(p) {
-   var v= readPath(p);
-   if (v === undefined) fail(RUNTIME, "Path does not exist");
-   return v;
+function fetch(path) {
+   var value= readPath(path);
+   if (value === undefined) fail(RUNTIME, E_PATH);
+   return value;
 }
 
 /* Namespace record and absolute selectors for writing a resolved path. */
-function target(p) {
-   if (p.i == X_CAP || p.i == X_CONST) fail(INVALID, "Namespace is read-only");
-   if (p.i != X_NODE && !p.k.length) fault("A namespace root cannot be written", p.lit);
-   return p.i == X_NODE? {n: nNs, k: cellKeys(nPath).concat(p.k)} : {n: nsOf(p.i), k: p.k};
+function target(path) {
+   if (path.i == X_CAP || path.i == X_CONST) fail(INVALID, E_ROOT);
+   if (path.i != X_NODE && !sizeOf(path.k)) fault(E_ROOT, path.lit);
+   return path.i == X_NODE? {n: nodeNs, k: cellKeys(nodePath).concat(path.k)} : {n: nsOf(path.i), k: path.k};
 }
 
 /* Refresh the cached value of the current node after the tree changed. */
 function sync() {
-   nVal= walk(nNs.v, cellKeys(nPath));
+   nodeVal= walk(nodeNs.v, cellKeys(nodePath));
 }
 
 /* ---------------------------------------------------------------------------
  * Matching single nodes
  */
 
-/* Run fn(a, b) as a match attempt.  A RUNTIME_ERROR inside becomes a false
+/* Run fn(arg1, arg2) as a match attempt.  A RUNTIME_ERROR inside becomes a false
  * result with the match state put back; every other failure propagates.
  */
-function attempt(fn, a, b) {
-   var sD= depth, sN= nNs, sP= nPath, sV= nVal, sO= tOver, sI= mIs, sR= mRx, sS= sink,
-      sL= sink && sink.length, sB= capBase, sA= AM, sT= at;
+function attempt(fn, arg1, arg2) {
+   var savedDepth= depth, savedNs= nodeNs, savedPath= nodePath, savedVal= nodeVal, savedOver= tempOver, savedIs= isMode, savedRx= rxMode, savedSink= sink,
+      savedSinkLen= sink && sizeOf(sink), savedBase= capBase, savedMatcher= matcher, savedDir= currentDir;
    try {
-      return fn(a, b);
+      return fn(arg1, arg2);
    }
    catch (x) {
       if (!(x instanceof Failure) || x.c != RUNTIME) throw x;
-      depth= sD; nNs= sN; nPath= sP; nVal= sV; tOver= sO; mIs= sI; mRx= sR; sink= sS;
-      if (sS) sS.length= sL;
-      capBase= sB; AM= sA; at= sT;
+      depth= savedDepth; nodeNs= savedNs; nodePath= savedPath; nodeVal= savedVal; tempOver= savedOver; isMode= savedIs; rxMode= savedRx; sink= savedSink;
+      if (savedSink) savedSink.length= savedSinkLen;
+      capBase= savedBase; matcher= savedMatcher; currentDir= savedDir;
       return false;
    }
 }
 
 /* Scalar equality as the match rules define it. */
-function same(a, b) {
-   var t= typeOf(a);
-   return t == typeOf(b) && (t == T_DATE? dateCmp(a, b, 1) === 0 : a === b);
+function same(left, right) {
+   var type= typeOf(left);
+   return type == typeOf(right) && (type == T_DATE? dateCmp(left, right, 1) === 0 : left === right);
 }
 
-/* Does the current node match spec s?  With lit set, s is plain data (the
+/* Does the current node match spec?  With literal set, spec is plain data (the
  * value of a function or reference) and its arrays are element lists.
  */
-function match(s, lit) {
-   var t= typeOf(s), v= nVal, ks, i, sP, r;
+function match(spec, literal) {
+   var type= typeOf(spec), value= nodeVal, keyList, i, savedPath, result;
    use(1);
-   if (mRx) {
-      // a character: v is its code point
-      if (t == T_STR && strLen(s) == 1) return v === codeOf(s);
-      if (t == T_NUM) return v === s;
-      if (t != T_ARR || lit || escaped(s)) fault("Value cannot match a character", !lit);
+   if (rxMode) {
+      // a character: value is its code point
+      if (type == T_STR && strLen(spec) == 1) return value === codeOf(spec);
+      if (type == T_NUM) return value === spec;
+      if (type != T_ARR || literal || escaped(spec)) fault(E_CONTEXT, !literal);
    }
-   if (t == T_OBJ) {
-      if (typeOf(v) != T_OBJ) return false;
+   if (type == T_OBJ) {
+      if (typeOf(value) != T_OBJ) return false;
       enter();
-      if (mIs) {
-         ks= keys(v);
-         for (i= 0; i < ks.length; i++) if (!owns(s, ks[i])) return depth--, false;
+      if (isMode) {
+         keyList= keys(value);
+         for (i= 0; i < sizeOf(keyList); i++) if (!owns(spec, keyList[i])) return depth--, false;
       }
-      ks= keys(s);
-      sP= nPath;
-      r= true;
-      for (i= 0; r && i < ks.length; i++) {
-         nPath= {u: sP, k: ks[i]};
-         nVal= get(v, ks[i]);
-         r= match(get(s, ks[i]), lit);
+      keyList= keys(spec);
+      savedPath= nodePath;
+      result= true;
+      for (i= 0; result && i < sizeOf(keyList); i++) {
+         nodePath= {u: savedPath, k: keyList[i]};
+         nodeVal= get(value, keyList[i]);
+         result= match(get(spec, keyList[i]), literal);
       }
-      nPath= sP;
-      nVal= v;
+      nodePath= savedPath;
+      nodeVal= value;
       depth--;
-      return r;
+      return result;
    }
-   if (t == T_ARR) {
-      if (lit || escaped(s)) return isArr(v) && arrayMatch(lit? s : s[0], v, lit? 1 : 0);
-      return matchOp(s);
+   if (type == T_ARR) {
+      if (literal || escaped(spec)) return isArr(value) && arrayMatch(literal? spec : spec[0], value, literal? 1 : 0);
+      return matchOp(spec);
    }
-   return same(v, s);
+   return same(value, spec);
 }
 
 /* Run a match of spec against a substitute current node. */
-function matchValue(spec, value, lit) {
-   var sN= nNs, sP= nPath, sV= nVal, sB= capBase, sR= mRx, r;
-   nNs= new Ns(value, K_NODE);
-   nPath= capBase= null;
-   nVal= value;
-   mRx= 0;
-   r= match(spec, lit);
-   nNs= sN; nPath= sP; nVal= sV; capBase= sB; mRx= sR;
-   return r;
+function matchValue(spec, value, literal) {
+   var savedNs= nodeNs, savedPath= nodePath, savedVal= nodeVal, savedBase= capBase, savedRx= rxMode, result;
+   nodeNs= new Ns(value, K_NODE);
+   nodePath= capBase= null;
+   nodeVal= value;
+   rxMode= 0;
+   result= match(spec, literal);
+   nodeNs= savedNs; nodePath= savedPath; nodeVal= savedVal; capBase= savedBase; rxMode= savedRx;
+   return result;
 }
 
 /* A directive in match context. */
-function matchOp(e) {
-   var sA= at, ent= entry(at= e, 0), id= ent.i, n= e.length, v= nVal, i, r, sS, sI, x, t;
-   if (id < X_ANY || id > X_NEAR) {
-      if (id == X_EX) {
-         x= macro(e);
-         if (x.k != X_VAL) {
-            if (x.k == X_ACT || (x.k == X_REG) != !!mRx) fail(INVALID, "Macro expanded in the wrong context");
+function matchOp(expr) {
+   var savedDir= currentDir, def= entry(currentDir= expr, 0), opcode= def.i, length= sizeOf(expr), value= nodeVal, i, result, savedScope, savedIs, temp, type;
+   if (opcode < X_ANY || opcode > X_NEAR) {
+      if (opcode == X_EX) {
+         temp= macro(expr);
+         if (temp.k != X_VAL) {
+            if (temp.k == X_ACT || (temp.k == X_REG) != !!rxMode) fail(INVALID, E_CONTEXT);
             enter();
-            r= match(x.b);
+            result= match(temp.b);
             depth--;
-            at= sA;
-            return r;
+            currentDir= savedDir;
+            return result;
          }
       }
-      at= sA;
-      return match(exec(e), 1);
+      currentDir= savedDir;
+      return match(exec(expr), 1);
    }
-   if (id > X_WITH) fail(INVALID, "Sequence test where a single node is expected");
+   if (opcode > X_WITH) fail(INVALID, E_CONTEXT);
    enter();
-   check(e, ent);
-   switch (id) {
+   check(expr, def);
+   switch (opcode) {
    case X_ANY:
    case X_NONE:
-      sS= sink;
+      savedScope= sink;
       sink= 0;
-      for (i= 1, r= false; !r && i < n; i++) r= attempt(match, e[i]);
-      sink= sS;
-      if (id == X_NONE) r= !r;
+      for (i= 1, result= false; !result && i < length; i++) result= attempt(match, expr[i]);
+      sink= savedScope;
+      if (opcode == X_NONE) result= !result;
       break;
    case X_ALL:
-      for (i= 1, r= true; r && i < n; i++) r= match(e[i]);
+      for (i= 1, result= true; result && i < length; i++) result= match(expr[i]);
       break;
    case X_HAS:
    case X_IS:
-      sI= mIs;
-      mIs= id == X_IS;
-      if (n > 2) {
-         x= av(e, 2, "v");
+      savedIs= isMode;
+      isMode= opcode == X_IS;
+      if (length > 2) {
+         temp= av(expr, 2, "v");
          // a reference or function spec is evaluated against the original node
-         t= isDir(e[1]) && ((i= entry(e[1], 0).i) < X_ANY || i > X_NEAR) && (i != X_EX || macro(e[1]).k == X_VAL);
-         r= matchValue(t? val(e[1]) : e[1], x, t);
+         type= isDir(expr[1]) && ((i= entry(expr[1], 0).i) < X_ANY || i > X_NEAR) && (i != X_EX || macro(expr[1]).k == X_VAL);
+         result= matchValue(type? val(expr[1]) : expr[1], temp, type);
       }
-      else r= match(e[1]);
-      mIs= sI;
+      else result= match(expr[1]);
+      isMode= savedIs;
       break;
    case X_EXISTS:
-      if (n > 1) {
-         x= pathOf(e[1], X_NODE);
-         r= readPath(x) !== undefined || !!walkGone;
+      if (length > 1) {
+         temp= pathOf(expr[1], X_NODE);
+         result= readPath(temp) !== undefined || !!walkGone;
       }
-      else r= v !== undefined;
+      else result= value !== undefined;
       break;
    case X_ARRAY:
-      r= isArr(v);
-      if (r && n > 1) {
-         x= av(e, 1, "i");
-         if (n == 2) {
-            r= mIs? v.length == x : v.length >= x;
+      result= isArr(value);
+      if (result && length > 1) {
+         temp= av(expr, 1, "i");
+         if (length == 2) {
+            result= isMode? sizeOf(value) == temp : sizeOf(value) >= temp;
          }
          else {
-            if (x < 0) x+= v.length;
-            r= x >= 0 && x <= v.length && arrayMatch(e, v, 2, x);
+            if (temp < 0) temp+= sizeOf(value);
+            result= temp >= 0 && temp <= sizeOf(value) && arrayMatch(expr, value, 2, temp);
          }
       }
       break;
    case X_STR:
-      r= typeof v == "string" && (n < 2 || arrayMatch(e[1], v, 3));
+      result= isStr(value) && (length < 2 || arrayMatch(expr[1], value, 3));
       break;
    case X_NUM:
-      r= typeof v == "number";
-      for (i= 1; i < n; i++) {
-         x= av(e, i, "z");
-         if (x !== null && !isFinite(x)) fault("Range bound must be finite");
-         if (x !== null && r) r= i == 1? x <= v : v <= x;
+      result= isNum(value);
+      for (i= 1; i < length; i++) {
+         temp= av(expr, i, "z");
+         if (temp !== null && !isFinite(temp)) fault(E_VALUE);
+         if (temp !== null && result) result= i == 1? temp <= value : value <= temp;
       }
       break;
    case X_BOOL:
-      r= typeof v == "boolean";
+      result= typeof value == "boolean";
       break;
    case X_DATE:
-      r= isDate(v);
+      result= isDate(value);
       break;
    case X_CHARS:
-      r= inChars(e, v);
+      result= inChars(expr, value);
       break;
    default: // WITH
-      sS= tOver;
-      bind(e, 2);
-      r= match(e[1]);
-      tOver= sS;
+      savedScope= tempOver;
+      bind(expr, 2);
+      result= match(expr[1]);
+      tempOver= savedScope;
    }
    depth--;
-   at= sA;
-   return r;
+   currentDir= savedDir;
+   return result;
 }
 
-/* Evaluate name/value pairs from e[i] on, stacking them as TEMP overrides.
+/* Evaluate name/value pairs from expr[index] on, stacking them as TEMP overrides.
  * A null name (LOCAL only) rebinds the current node instead.
  */
-function bind(e, i) {
-   var v;
-   for (; i < e.length; i+= 2) {
-      v= val(e[i + 1]);
-      if (e[i] === null) {
-         nNs= new Ns(v, K_NODE);
-         nPath= null;
-         nVal= v;
+function bind(expr, index) {
+   var value;
+   for (; index < sizeOf(expr); index+= 2) {
+      value= val(expr[index + 1]);
+      if (expr[index] === null) {
+         nodeNs= new Ns(value, K_NODE);
+         nodePath= null;
+         nodeVal= value;
       }
-      else tOver= {k: String(e[i]), v: v, u: tOver};
+      else tempOver= {k: String(expr[index]), v: value, u: tempOver};
    }
 }
 
 /* Resolve the macro object an EX refers to. */
-function macro(e) {
-   var m;
-   check(e, entry(e, 0));
-   m= fetch(pathOf(e[1], X_CONST));
-   if (!(m instanceof Macro)) fail(RUNTIME, "EX requires a macro object");
+function macro(expr) {
+   var macroObj;
+   check(expr, entry(expr, 0));
+   macroObj= fetch(pathOf(expr[1], X_CONST));
+   if (!(macroObj instanceof Macro)) fail(RUNTIME, E_TYPE);
    use(1);
-   return m;
+   return macroObj;
 }
 
 /* Begin a new match state on the current node.  Returns false, or on success
  * true (want = 0) or the captures as an object (want = 1).
  */
 function tryMatch(spec, want) {
-   var sS= sink, sB= capBase, sI= mIs, sR= mRx, sA= AM, r, o, i, k;
+   var savedSink= sink, savedBase= capBase, savedIs= isMode, savedRx= rxMode, savedMatcher= matcher, result, captures, i, name;
    sink= want? [] : 0;
-   capBase= nPath;
-   mIs= false;
-   mRx= 0;
-   AM= 0;
-   r= attempt(match, spec);
-   if (r && want) {
-      o= {};
-      for (i= 0; i < sink.length; i++) {
-         k= sink[i][0];
-         if (owns(o, k)) fail(INVALID, "Duplicate capture name");
-         set(o, k, sink[i][1]);
+   capBase= nodePath;
+   isMode= false;
+   rxMode= 0;
+   matcher= 0;
+   result= attempt(match, spec);
+   if (result && want) {
+      captures= {};
+      for (i= 0; i < sizeOf(sink); i++) {
+         name= sink[i][0];
+         if (owns(captures, name)) fail(INVALID, E_CAPTURE);
+         set(captures, name, sink[i][1]);
       }
-      r= o;
+      result= captures;
    }
-   sink= sS; capBase= sB; mIs= sI; mRx= sR; AM= sA;
-   return r;
+   sink= savedSink; capBase= savedBase; isMode= savedIs; rxMode= savedRx; matcher= savedMatcher;
+   return result;
 }
 
 /* ---------------------------------------------------------------------------
@@ -882,72 +915,94 @@ function tryMatch(spec, want) {
  * flat: [lo, hi, lo, hi, ...].  A wildcard is then one interval, whatever
  * its bounds.
  */
+/* Property names of internal records are kept short because the minifier
+ * does not rename properties.
+ *
+ * The "matcher" record describes the array match in progress:
+ *   a  subject array (code points for a string)     n  its length
+ *   c  path cell of the subject                     g  subject has pending deletions
+ *   m  memo of leaf tests by leaf id and position   o  memo of one() and runLen()
+ *   i  next node id       p  capture-name prefix    q  inside a group with "near"
+ *   K  key lists: [position, length, start, capturing leaf]
+ *   ix literal string index      S  start set for resolve()      R  regex root
+ *   f  final (capturing) pass of trace()            s  capture sink for that pass
+ *
+ * A prepared pattern node:
+ *   t  type (N_*)          k  children             x  spec (leaf) or code list
+ *   is "is" mode at a leaf w  width (undefined = computed per position)
+ *   i  id for the memos    pure  no tracked nodes below, so results can be memoised
+ *   e  the REP or WITH expression                  mn, mx  literal REP bounds
+ *   run  REP of a single one-element leaf          lit  literal regex leaf
+ *   key  takes part in resolution    nm  capture name    near, lg  preferences
+ *   A  allowed starts (constraint)   L  fixed length (constraint)
+ *   rec  [start, ends, ...] recorded by trace()    done  capture already emitted
+ */
 var N_LEAF= 0, N_SEQ= 1, N_ANY= 2, N_ALL= 3, N_REP= 4, N_CAN= 5, N_CANT= 6, N_START= 7, N_END= 8, N_WITH= 9;
 
 /* Append an interval.  Out-of-order input is flagged for norm() to repair. */
-function add(r, lo, hi) {
-   var n= r.length;
-   if (n && lo >= r[n - 2] && lo <= r[n - 1] + 1) {
-      if (hi > r[n - 1]) r[n - 1]= hi;
+function add(set, lo, hi) {
+   var length= sizeOf(set);
+   if (length && lo >= set[length - 2] && lo <= set[length - 1] + 1) {
+      if (hi > set[length - 1]) set[length - 1]= hi;
    }
    else {
-      if (n && lo < r[n - 2]) r.x= 1;
-      r.push(lo, hi);
+      if (length && lo < set[length - 2]) set.x= 1;
+      set.push(lo, hi);
    }
 }
 
-function norm(r) {
-   var p= [], i, o= [];
-   if (!r.x) return r;
-   use(r.length * 4);
-   for (i= 0; i < r.length; i+= 2) p.push([r[i], r[i + 1]]);
-   p.sort(function(a, b) {
-      return a[0] - b[0];
+function norm(set) {
+   var pairs= [], i, out= [];
+   if (!set.x) return set;
+   use(sizeOf(set) * 4);
+   for (i= 0; i < sizeOf(set); i+= 2) pairs.push([set[i], set[i + 1]]);
+   pairs.sort(function(left, right) {
+      return left[0] - right[0];
    });
-   for (i= 0; i < p.length; i++) add(o, p[i][0], p[i][1]);
-   return o;
+   for (i= 0; i < sizeOf(pairs); i++) add(out, pairs[i][0], pairs[i][1]);
+   return out;
 }
 
-function inter(a, b) {
-   var r= [], i= 0, j= 0, lo, hi;
-   use((a.length + b.length) / 2);
-   while (i < a.length && j < b.length) {
-      lo= a[i] > b[j]? a[i] : b[j];
-      hi= a[i + 1] < b[j + 1]? a[i + 1] : b[j + 1];
-      if (lo <= hi) r.push(lo, hi);
-      if (a[i + 1] < b[j + 1]) i+= 2; else j+= 2;
+function inter(setA, setB) {
+   var result= [], i= 0, j= 0, lo, hi;
+   use((sizeOf(setA) + sizeOf(setB)) / 2);
+   while (i < sizeOf(setA) && j < sizeOf(setB)) {
+      lo= setA[i] > setB[j]? setA[i] : setB[j];
+      hi= setA[i + 1] < setB[j + 1]? setA[i + 1] : setB[j + 1];
+      if (lo <= hi) result.push(lo, hi);
+      if (setA[i + 1] < setB[j + 1]) i+= 2; else j+= 2;
    }
-   return r;
+   return result;
 }
 
 /* a without b */
-function minus(a, b) {
-   var r= [], i, j= 0, lo, hi;
-   use((a.length + b.length) / 2);
-   for (i= 0; i < a.length; i+= 2) {
-      lo= a[i];
-      hi= a[i + 1];
-      while (j < b.length && b[j + 1] < lo) j+= 2;
-      for (; j < b.length && b[j] <= hi; j+= 2) {
-         if (b[j] > lo) r.push(lo, b[j] - 1);
-         lo= b[j + 1] + 1;
+function minus(setA, setB) {
+   var result= [], i, j= 0, lo, hi;
+   use((sizeOf(setA) + sizeOf(setB)) / 2);
+   for (i= 0; i < sizeOf(setA); i+= 2) {
+      lo= setA[i];
+      hi= setA[i + 1];
+      while (j < sizeOf(setB) && setB[j + 1] < lo) j+= 2;
+      for (; j < sizeOf(setB) && setB[j] <= hi; j+= 2) {
+         if (setB[j] > lo) result.push(lo, setB[j] - 1);
+         lo= setB[j + 1] + 1;
          if (lo > hi) break;
       }
-      if (lo <= hi) r.push(lo, hi);
+      if (lo <= hi) result.push(lo, hi);
    }
-   return r;
+   return result;
 }
 
-function union(a, b) {
-   var r= a.slice(0), i;
-   for (i= 0; i < b.length; i+= 2) add(r, b[i], b[i + 1]);
-   return norm(r);
+function union(setA, setB) {
+   var result= setA.slice(0), i;
+   for (i= 0; i < sizeOf(setB); i+= 2) add(result, setB[i], setB[i + 1]);
+   return norm(result);
 }
 
-function sameSet(a, b) {
-   var i= a.length;
-   if (i != b.length) return false;
-   while (i--) if (a[i] != b[i]) return false;
+function sameSet(setA, setB) {
+   var i= sizeOf(setA);
+   if (i != sizeOf(setB)) return false;
+   while (i--) if (setA[i] != setB[i]) return false;
    return true;
 }
 
@@ -959,590 +1014,590 @@ function sameSet(a, b) {
  * Returns the evaluated value, which the caller inspects if not an object.
  */
 function opts(src, spec) {
-   var ks, i, k, v, x;
+   var keyList, i, key, value, temp;
    if (typeOf(src) == T_OBJ) {
-      ks= keys(src);
-      for (i= 0; i < ks.length; i++) {
-         k= ks[i];
-         if (!hasOwn.call(spec, k)) fail(INVALID, "Unknown option " + k);
-         chk(get(src, k), spec[k]);
+      keyList= keys(src);
+      for (i= 0; i < sizeOf(keyList); i++) {
+         key= keyList[i];
+         if (!hasOwn.call(spec, key)) fail(INVALID, E_OPTION);
+         chk(get(src, key), spec[key]);
       }
    }
-   v= val(src);
+   value= val(src);
    lastLit= !isDir(src);
-   if (typeOf(v) == T_OBJ) {
-      ks= keys(v);
-      for (i= 0; i < ks.length; i++) {
-         k= ks[i];
-         if (!hasOwn.call(spec, k)) fail(RUNTIME, "Unknown option " + k);
-         if (!okVal(get(v, k), spec[k])) fail(RUNTIME, "Option " + k + " has the wrong type");
+   if (typeOf(value) == T_OBJ) {
+      keyList= keys(value);
+      for (i= 0; i < sizeOf(keyList); i++) {
+         key= keyList[i];
+         if (!hasOwn.call(spec, key)) fail(RUNTIME, E_OPTION);
+         if (!okVal(get(value, key), spec[key])) fail(RUNTIME, E_OPTION);
       }
    }
-   return v;
+   return value;
 }
 
 var groupSpec= {name: "j", prefix: "s", near: "i", "long": "b", exact: "b"};
 
-function wild(mn, mx) {
-   return {t: N_REP, mn: mn, mx: mx, i: AM.i++, pure: 1};
+function wild(minimum, maximum) {
+   return {t: N_REP, mn: minimum, mx: maximum, i: matcher.i++, pure: 1};
 }
 
-function kids(s, i, tr) {
-   var r= [];
-   for (; i < s.length; i++) r.push(prep(s[i], tr));
-   return r;
+function kids(list, from, tracked) {
+   var result= [];
+   for (; from < sizeOf(list); from++) result.push(prep(list[from], tracked));
+   return result;
 }
 
 /* Evaluate a WITH binding during preparation, keeping a failure as its value. */
-function held(s) {
-   var r= attempt(function() {
-      return [val(s)];
+function held(source) {
+   var result= attempt(function() {
+      return [val(source)];
    });
-   return r? r[0] : new Failure(RUNTIME, "WITH binding failed during preparation");
+   return result? result[0] : new Failure(RUNTIME, "WITH binding failed during preparation");
 }
 
-/* Literal REP bounds as [min, max], max -1 meaning unbounded.  lit says
+/* Literal REP bounds as [min, max], max -1 meaning unbounded.  literal says
  * whether a violation is the graft's fault or the data's.
  */
-function repBounds(e, lit) {
-   var mn= e.length > 1? av(e, 1, "u") : 0, mx= e.length > 2? av(e, 2, "i") : e.length > 1? mn : -1;
-   if (!mx) mx= mn;
-   if (mx < -1 || (mx >= 0 && mx < mn)) fault("Invalid repetition bounds", lit);
-   return [mn, mx];
+function repBounds(expr, literal) {
+   var minimum= sizeOf(expr) > 1? av(expr, 1, "u") : 0, maximum= sizeOf(expr) > 2? av(expr, 2, "i") : sizeOf(expr) > 1? minimum : -1;
+   if (!maximum) maximum= minimum;
+   if (maximum < -1 || (maximum >= 0 && maximum < minimum)) fault(E_VALUE, literal);
+   return [minimum, maximum];
 }
 
-/* Build the record for one element of a sequence pattern.  tr is true while
+/* Build the record for one element of a sequence pattern.  tracked is true while
  * preferences and captures still count (not under ANY, REP, CAN, CANT).
  */
-function prep(s, tr) {
-   var X= {t: N_LEAF, x: s, is: mIs, w: 1, i: AM.i++, pure: !tr}, id= 99, ent, n= s && s.length, c, t= typeOf(s),
-      sI= mIs, sP= AM.p, sQ= AM.q, sO= tOver, i, v;
+function prep(spec, tracked) {
+   var node= {t: N_LEAF, x: spec, is: isMode, w: 1, i: matcher.i++, pure: !tracked}, opcode= 99, def, length= spec && sizeOf(spec), config, type= typeOf(spec),
+      savedIs= isMode, savedPrefix= matcher.p, savedNear= matcher.q, savedOver= tempOver, i, value;
    use(2, 96, 1);
-   if (t == T_ARR && !escaped(s)) {
-      ent= entry(s, 0);
-      id= ent.i;
-      if (id == X_EX) {
-         v= macro(s);
-         if (v.k != X_VAL) {
-            if (v.k == X_ACT || (v.k == X_REG) != !!mRx) fail(INVALID, "Macro expanded in the wrong context");
+   if (type == T_ARR && !escaped(spec)) {
+      def= entry(spec, 0);
+      opcode= def.i;
+      if (opcode == X_EX) {
+         value= macro(spec);
+         if (value.k != X_VAL) {
+            if (value.k == X_ACT || (value.k == X_REG) != !!rxMode) fail(INVALID, E_CONTEXT);
             enter();
-            X= prep(v.b, tr);
+            node= prep(value.b, tracked);
             depth--;
-            return X;
+            return node;
          }
-         if (mRx) X.w= undefined;
+         if (rxMode) node.w= undefined;
       }
-      else if (id < X_ANY || id > X_NEAR) {
+      else if (opcode < X_ANY || opcode > X_NEAR) {
          // references and functions are evaluated per element
-         if (mRx) X.w= undefined;
+         if (rxMode) node.w= undefined;
       }
-      else if (id == X_ANY || id == X_ALL) {
-         check(s, ent, 1);
-         X.t= id == X_ANY? N_ANY : N_ALL;
-         X.k= kids(s, 1, tr && id == X_ALL);
+      else if (opcode == X_ANY || opcode == X_ALL) {
+         check(spec, def, 1);
+         node.t= opcode == X_ANY? N_ANY : N_ALL;
+         node.k= kids(spec, 1, tracked && opcode == X_ALL);
       }
-      else if (id == X_WITH) {
-         check(s, ent, 1);
-         X.t= N_WITH;
-         X.e= s;
-         for (i= 2; i < n; i+= 2) tOver= {k: String(s[i]), v: held(s[i + 1]), u: tOver};
-         X.k= [prep(s[1], tr)];
-         tOver= sO;
+      else if (opcode == X_WITH) {
+         check(spec, def, 1);
+         node.t= N_WITH;
+         node.e= spec;
+         for (i= 2; i < length; i+= 2) tempOver= {k: String(spec[i]), v: held(spec[i + 1]), u: tempOver};
+         node.k= [prep(spec[1], tracked)];
+         tempOver= savedOver;
       }
-      else if (id == X_REP) {
-         check(s, ent, 1);
-         X.t= N_REP;
-         X.e= s;
-         if (!(isDir(s[1]) || isDir(s[2]))) {
-            v= repBounds(s, 1);
-            X.mn= v[0];
-            X.mx= v[1];
+      else if (opcode == X_REP) {
+         check(spec, def, 1);
+         node.t= N_REP;
+         node.e= spec;
+         if (!(isDir(spec[1]) || isDir(spec[2]))) {
+            value= repBounds(spec, 1);
+            node.mn= value[0];
+            node.mx= value[1];
          }
-         else if (typeof s[2] == "number" && s[2] < -1) fail(INVALID, "Invalid repetition bounds");
-         if (n > 3 && !(isDir(s[3]) && entry(s[3], 0).i == X_EXISTS && s[3].length == 1)) {
-            X.k= [prep(s[3], 0)];
-            X.run= !X.k[0].t && X.k[0].w == 1;
+         else if (isNum(spec[2]) && spec[2] < -1) fail(INVALID, E_VALUE);
+         if (length > 3 && !(isDir(spec[3]) && entry(spec[3], 0).i == X_EXISTS && sizeOf(spec[3]) == 1)) {
+            node.k= [prep(spec[3], 0)];
+            node.run= !node.k[0].t && node.k[0].w == 1;
          }
       }
-      else if (id > X_REP && id < X_SEQ) {
-         check(s, ent, 1);
-         X.t= id == X_START? N_START : id == X_END? N_END : id == X_CAN? N_CAN : N_CANT;
-         if (id > X_END) X.k= [{t: N_SEQ, k: kids(s, 1, 0), pure: 1}];
+      else if (opcode > X_REP && opcode < X_SEQ) {
+         check(spec, def, 1);
+         node.t= opcode == X_START? N_START : opcode == X_END? N_END : opcode == X_CAN? N_CAN : N_CANT;
+         if (opcode > X_END) node.k= [{t: N_SEQ, k: kids(spec, 1, 0), pure: 1}];
       }
-      else if (id > X_CANT) {
+      else if (opcode > X_CANT) {
          // SEQ, GROUP, LONG, SHORT, NEAR
-         check(s, ent, 1);
-         X.t= N_SEQ;
-         c= {};
+         check(spec, def, 1);
+         node.t= N_SEQ;
+         config= {};
          i= 1;
-         if (id == X_LONG || id == X_SHORT) c["long"]= id == X_LONG;
-         else if (id == X_NEAR) {
-            chk(s[1], "i");
-            c.near= av(s, 1, "i");
+         if (opcode == X_LONG || opcode == X_SHORT) config["long"]= opcode == X_LONG;
+         else if (opcode == X_NEAR) {
+            chk(spec[1], "i");
+            config.near= av(spec, 1, "i");
             i= 2;
          }
-         else if (id == X_GROUP) {
+         else if (opcode == X_GROUP) {
             i= 2;
-            v= opts(s[1], groupSpec);
-            t= typeOf(v);
-            if (t == T_OBJ) c= v;
-            else if (t == T_BOOL) c["long"]= v;
-            else if (t == T_STR || isInt(v)) c.name= v;
-            else if (t != T_NULL) fault("Invalid GROUP configuration");
+            value= opts(spec[1], groupSpec);
+            type= typeOf(value);
+            if (type == T_OBJ) config= value;
+            else if (type == T_BOOL) config["long"]= value;
+            else if (type == T_STR || isInt(value)) config.name= value;
+            else if (type != T_NULL) fault(E_OPTION);
          }
-         if (owns(c, "exact")) mIs= c.exact;
-         if (owns(c, "name")) {
-            if (!owns(c, "long")) c["long"]= true;
-            if (tr) X.nm= AM.p + c.name;
+         if (owns(config, "exact")) isMode= config.exact;
+         if (owns(config, "name")) {
+            if (!owns(config, "long")) config["long"]= true;
+            if (tracked) node.nm= matcher.p + config.name;
          }
-         if (owns(c, "near")) {
-            if (AM.q) fail(INVALID, "Nested position preferences");
-            AM.q= 1;
-            if (tr) {
-               X.near= c.near < 0? c.near + AM.n : c.near;
-               AM.K[0].push({X: X, m: 0});
+         if (owns(config, "near")) {
+            if (matcher.q) fail(INVALID, E_CONTEXT);
+            matcher.q= 1;
+            if (tracked) {
+               node.near= config.near < 0? config.near + matcher.n : config.near;
+               matcher.K[0].push({X: node, m: 0});
             }
          }
-         if (tr && owns(c, "long")) {
-            X.lg= c["long"];
-            AM.K[1].push({X: X, m: 1});
+         if (tracked && owns(config, "long")) {
+            node.lg= config["long"];
+            matcher.K[1].push({X: node, m: 1});
          }
-         if (X.near !== undefined || X.lg !== undefined) {
-            X.key= 1;
-            AM.K[2].push({X: X, m: 2});
+         if (node.near !== undefined || node.lg !== undefined) {
+            node.key= 1;
+            matcher.K[2].push({X: node, m: 2});
          }
-         if (owns(c, "prefix")) AM.p+= c.prefix;
-         X.k= kids(s, i, tr);
-         mIs= sI;
-         AM.p= sP;
-         AM.q= sQ;
-         if (id == X_NEAR) X= {t: N_SEQ, k: [wild(0, -1), X], pure: !tr};
+         if (owns(config, "prefix")) matcher.p+= config.prefix;
+         node.k= kids(spec, i, tracked);
+         isMode= savedIs;
+         matcher.p= savedPrefix;
+         matcher.q= savedNear;
+         if (opcode == X_NEAR) node= {t: N_SEQ, k: [wild(0, -1), node], pure: !tracked};
       }
-      else check(s, ent);
+      else check(spec, def);
    }
-   if (!X.t) {
-      if (mRx && id == 99) {
+   if (!node.t) {
+      if (rxMode && opcode == 99) {
          // literal in regex context
-         if (t == T_STR) {
-            c= chars(s);
-            for (i= 0; i < c.length; i++) c[i]= codeOf(c[i]);
-            X.w= c.length;
-            X.x= c;
-            X.lit= 1;
+         if (type == T_STR) {
+            config= chars(spec);
+            for (i= 0; i < sizeOf(config); i++) config[i]= codeOf(config[i]);
+            node.w= sizeOf(config);
+            node.x= config;
+            node.lit= 1;
          }
-         else if (isInt(s) && s >= 0) {
-            X.x= [s];
-            X.lit= 1;
+         else if (isInt(spec) && spec >= 0) {
+            node.x= [spec];
+            node.lit= 1;
          }
-         else fail(INVALID, "Value cannot match a character");
+         else fail(INVALID, E_CONTEXT);
       }
-      else if (tr && (t == T_OBJ || id == 99 && t == T_ARR || id == X_ARRAY || id == X_STR || id == X_IS || id == X_HAS)) {
-         X.key= 1;
-         AM.K[3].push({X: X, m: 2});
+      else if (tracked && (type == T_OBJ || opcode == 99 && type == T_ARR || opcode == X_ARRAY || opcode == X_STR || opcode == X_IS || opcode == X_HAS)) {
+         node.key= 1;
+         matcher.K[3].push({X: node, m: 2});
       }
    }
-   return X;
+   return node;
 }
 
 /* --- reachability --- */
 
-/* Test a leaf at position p with the element as the current node.  Returns
+/* Test a leaf at position pos with the element as the current node.  Returns
  * the number of elements consumed, or -1.
  */
-function leafTest(X, p) {
-   var sP= nPath, sV= nVal, sI= mIs, r, v, i, c, a= AM.a;
-   if (X.lit) {
-      c= X.x;
-      for (i= 0; i < c.length; i++) if (a[p + i] !== c[i]) return -1;
-      return c.length;
+function leafTest(leaf, pos) {
+   var savedPath= nodePath, savedVal= nodeVal, savedIs= isMode, result, value, i, codeList, subject= matcher.a;
+   if (leaf.lit) {
+      codeList= leaf.x;
+      for (i= 0; i < sizeOf(codeList); i++) if (subject[pos + i] !== codeList[i]) return -1;
+      return sizeOf(codeList);
    }
-   if (AM.g && gone(a, p)) fail(RUNTIME, "Array element is pending deletion");
-   nPath= {u: AM.c, k: p};
-   nVal= a[p];
-   mIs= X.is;
-   if (X.w === undefined) {
+   if (matcher.g && gone(subject, pos)) fail(RUNTIME, E_PATH);
+   nodePath= {u: matcher.c, k: pos};
+   nodeVal= subject[pos];
+   isMode= leaf.is;
+   if (leaf.w === undefined) {
       // a computed value in regex context: a code point or a literal string
-      v= val(X.x);
-      r= -1;
-      if (typeof v == "string") {
-         c= chars(v);
-         for (i= 0; i < c.length && a[p + i] === codeOf(c[i]); i++);
-         if (i == c.length) r= i;
+      value= val(leaf.x);
+      result= -1;
+      if (isStr(value)) {
+         codeList= chars(value);
+         for (i= 0; i < sizeOf(codeList) && subject[pos + i] === codeOf(codeList[i]); i++);
+         if (i == sizeOf(codeList)) result= i;
       }
-      else if (typeof v == "number") {
-         if (v === nVal) r= 1;
+      else if (isNum(value)) {
+         if (value === nodeVal) result= 1;
       }
-      else fail(RUNTIME, "Value cannot match a character");
+      else fail(RUNTIME, E_CONTEXT);
    }
-   else r= p < AM.n && match(X.x)? 1 : -1;
-   nPath= sP; nVal= sV; mIs= sI;
-   return r;
+   else result= pos < matcher.n && match(leaf.x)? 1 : -1;
+   nodePath= savedPath; nodeVal= savedVal; isMode= savedIs;
+   return result;
 }
 
-function hit(X, p) {
-   var k= X.i * (AM.n + 1) + p, r= AM.m[k], sS;
-   if (r === undefined) {
+function hit(leaf, pos) {
+   var key= leaf.i * (matcher.n + 1) + pos, result= matcher.m[key], savedSink;
+   if (result === undefined) {
       use(1);
-      sS= sink;
+      savedSink= sink;
       sink= 0;
-      r= attempt(leafTest, X, p);
-      sink= sS;
-      AM.m[k]= r= r === false? -1 : r;
+      result= attempt(leafTest, leaf, pos);
+      sink= savedSink;
+      matcher.m[key]= result= result === false? -1 : result;
    }
-   return r;
+   return result;
 }
 
 /* Map each string in the subject to the ascending list of its positions. */
 function index() {
-   var a= AM.a, n= AM.n, ix= AM.ix= {}, p, v, l;
-   use(n, n * 16 + 32, 1);
-   for (p= 0; p < n; p++)
-      if (typeof (v= a[p]) == "string") {
-         l= get(ix, v);
-         if (!l) set(ix, v, l= []);
-         l.push(p);
+   var subject= matcher.a, length= matcher.n, map= matcher.ix= {}, pos, value, list;
+   use(length, length * 16 + 32, 1);
+   for (pos= 0; pos < length; pos++)
+      if (typeof (value= subject[pos]) == "string") {
+         list= get(map, value);
+         if (!list) set(map, value, list= []);
+         list.push(pos);
       }
-   return ix;
+   return map;
 }
 
-/* With E absent: every position X can end at when started somewhere in S.
- * With E: the positions in S from which X can end somewhere in E.
+/* Without ends: every position node can end at when started somewhere in starts.
+ * With ends: the positions in starts from which node can end somewhere in ends.
  */
-function go(X, S, E) {
-   var r= [], t= X.t, i, j, p, e, w, T;
-   if (X.A) S= inter(S, X.A);
-   use(S.length + 1);
-   if (t == N_START || t == N_END) return inter(E? inter(S, E) : S, t == N_START? [0, 0] : [AM.n, AM.n]);
-   if (t == N_ANY) {
-      for (i= 0; i < X.k.length; i++) {
-         T= go(X.k[i], S, E);
-         for (j= 0; j < T.length; j+= 2) add(r, T[j], T[j + 1]);
+function go(node, starts, ends) {
+   var result= [], type= node.t, i, j, pos, reached, width, set;
+   if (node.A) starts= inter(starts, node.A);
+   use(sizeOf(starts) + 1);
+   if (type == N_START || type == N_END) return inter(ends? inter(starts, ends) : starts, type == N_START? [0, 0] : [matcher.n, matcher.n]);
+   if (type == N_ANY) {
+      for (i= 0; i < sizeOf(node.k); i++) {
+         set= go(node.k[i], starts, ends);
+         for (j= 0; j < sizeOf(set); j+= 2) add(result, set[j], set[j + 1]);
       }
-      return norm(r);
+      return norm(result);
    }
-   if (t == N_SEQ && X.L === undefined) return fold(X, S, E);
-   if (t == N_LEAF) {
-      w= X.w;
-      if (!E && typeof X.x == "string" && !mRx && !AM.g && S.length && S[S.length - 1] - S[0] > 16) {
+   if (type == N_SEQ && node.L === undefined) return fold(node, starts, ends);
+   if (type == N_LEAF) {
+      width= node.w;
+      if (!ends && isStr(node.x) && !rxMode && !matcher.g && sizeOf(starts) && starts[sizeOf(starts) - 1] - starts[0] > 16) {
          // a literal string over a wide span: look its positions up instead of testing each element
-         T= get(AM.ix || index(), X.x) || [];
-         use(T.length + 1);
-         for (i= j= 0; i < T.length && j < S.length;) {
-            p= T[i];
-            if (p > S[j + 1]) j+= 2;
+         set= get(matcher.ix || index(), node.x) || [];
+         use(sizeOf(set) + 1);
+         for (i= j= 0; i < sizeOf(set) && j < sizeOf(starts);) {
+            pos= set[i];
+            if (pos > starts[j + 1]) j+= 2;
             else {
-               if (p >= S[j]) add(r, p + 1, p + 1);
+               if (pos >= starts[j]) add(result, pos + 1, pos + 1);
                i++;
             }
          }
-         return r;
+         return result;
       }
-      if (E && w !== undefined) {
-         T= [];
-         for (i= 0; i < E.length; i+= 2) if (E[i + 1] >= w) T.push(E[i] < w? 0 : E[i] - w, E[i + 1] - w);
-         S= inter(S, T);
+      if (ends && width !== undefined) {
+         set= [];
+         for (i= 0; i < sizeOf(ends); i+= 2) if (ends[i + 1] >= width) set.push(ends[i] < width? 0 : ends[i] - width, ends[i + 1] - width);
+         starts= inter(starts, set);
       }
    }
-   for (i= 0; i < S.length; i+= 2)
-      for (p= S[i]; p <= S[i + 1]; p++) {
-         if (t == N_LEAF) {
-            e= hit(X, p);
-            if (e >= 0 && (!E || w !== undefined || inter(E, [p + e, p + e]).length)) add(r, E? p : p + e, E? p : p + e);
+   for (i= 0; i < sizeOf(starts); i+= 2)
+      for (pos= starts[i]; pos <= starts[i + 1]; pos++) {
+         if (type == N_LEAF) {
+            reached= hit(node, pos);
+            if (reached >= 0 && (!ends || width !== undefined || inter(ends, [pos + reached, pos + reached]).length)) add(result, ends? pos : pos + reached, ends? pos : pos + reached);
          }
          else {
-            e= one(X, p);
-            if (E) {
-               if (inter(e, E).length) add(r, p, p);
+            reached= one(node, pos);
+            if (ends) {
+               if (inter(reached, ends).length) add(result, pos, pos);
             }
-            else for (j= 0; j < e.length; j+= 2) add(r, e[j], e[j + 1]);
+            else for (j= 0; j < sizeOf(reached); j+= 2) add(result, reached[j], reached[j + 1]);
          }
       }
-   return norm(r);
+   return norm(result);
 }
 
-/* Run the children of a sequence over S.  With E, fold back to the starts
- * that reach E; with keep, return every intermediate trimmed set.
+/* Run the children of a sequence over starts.  With ends, fold back to the starts
+ * that reach them; with keep, return every intermediate trimmed set.
  */
-function fold(X, S, E, keep) {
-   var F= [S], n= X.k.length, i, T;
-   for (i= 0; i < n; i++) F.push(go(X.k[i], F[i]));
-   if (!E) return F[n];
-   T= [];
-   T[n]= inter(F[n], E);
-   for (i= n; i--;) T[i]= go(X.k[i], F[i], T[i + 1]);
-   return keep? T : T[0];
+function fold(node, starts, ends, keep) {
+   var forward= [starts], count= sizeOf(node.k), i, trimmed;
+   for (i= 0; i < count; i++) forward.push(go(node.k[i], forward[i]));
+   if (!ends) return forward[count];
+   trimmed= [];
+   trimmed[count]= inter(forward[count], ends);
+   for (i= count; i--;) trimmed[i]= go(node.k[i], forward[i], trimmed[i + 1]);
+   return keep? trimmed : trimmed[0];
 }
 
-/* Bind a WITH's values for start s, then call fn under them with fresh memo
+/* Bind a WITH's values for a start position, then call fn under them with fresh memo
  * tables.  Returns fn's result, or undefined when a binding fails.
  */
-function inWith(X, s, fn, a, b, c) {
-   var sO= tOver, sM= AM.m, sQ= AM.o, sP= nPath, sV= nVal, r;
-   nPath= {u: AM.c, k: s};
-   nVal= AM.a[s];
-   r= attempt(function() {
-      bind(X.e, 2);
+function inWith(node, start, fn, arg1, arg2, arg3) {
+   var savedOver= tempOver, savedMemo= matcher.m, savedOnce= matcher.o, savedPath= nodePath, savedVal= nodeVal, result;
+   nodePath= {u: matcher.c, k: start};
+   nodeVal= matcher.a[start];
+   result= attempt(function() {
+      bind(node.e, 2);
       return 1;
    });
-   nPath= sP; nVal= sV;
-   if (r) {
-      AM.m= {};
-      AM.o= {};
-      r= fn(a, b, c);
-      AM.m= sM;
-      AM.o= sQ;
+   nodePath= savedPath; nodeVal= savedVal;
+   if (result) {
+      matcher.m= {};
+      matcher.o= {};
+      result= fn(arg1, arg2, arg3);
+      matcher.m= savedMemo;
+      matcher.o= savedOnce;
    }
-   else r= undefined;
-   tOver= sO;
-   return r;
+   else result= undefined;
+   tempOver= savedOver;
+   return result;
 }
 
-/* Evaluate computed REP bounds with the element at s as the current node. */
-function boundsAt(X, s) {
-   var sP= nPath, sV= nVal, r;
-   nPath= {u: AM.c, k: s};
-   nVal= AM.a[s];
-   r= repBounds(X.e, 0);
-   nPath= sP; nVal= sV;
-   return r;
+/* Evaluate computed REP bounds with the element at start as the current node. */
+function boundsAt(node, start) {
+   var savedPath= nodePath, savedVal= nodeVal, result;
+   nodePath= {u: matcher.c, k: start};
+   nodeVal= matcher.a[start];
+   result= repBounds(node.e, 0);
+   nodePath= savedPath; nodeVal= savedVal;
+   return result;
 }
 
-/* Count of consecutive hits of leaf L from s, memoised per position. */
-function runLen(L, s) {
-   var n= AM.n, base= -(L.i * (n + 1)) - 1, p= s, c;
-   while (p < n && (c= AM.o[base - p]) === undefined && hit(L, p) >= 0) p++;
-   if (c === undefined || p == n) {
-      c= 0;
-      if (p < n) AM.o[base - p]= 0;
+/* Count of consecutive hits of a leaf from start, memoised per position. */
+function runLen(leaf, start) {
+   var length= matcher.n, base= -(leaf.i * (length + 1)) - 1, pos= start, count;
+   while (pos < length && (count= matcher.o[base - pos]) === undefined && hit(leaf, pos) >= 0) pos++;
+   if (count === undefined || pos == length) {
+      count= 0;
+      if (pos < length) matcher.o[base - pos]= 0;
    }
-   while (p > s) AM.o[base - --p]= ++c;
-   return c;
+   while (pos > start) matcher.o[base - --pos]= ++count;
+   return count;
 }
 
 /* Ends reachable by one of the nodes that must be run a start at a time. */
-function one(X, s) {
-   var t= X.t, k= X.i * (AM.n + 1) + s, r, i, n= AM.n, mn, mx, cur, acc, nw, nxt, c;
-   if (X.pure && (r= AM.o[k])) return r;
+function one(node, start) {
+   var type= node.t, key= node.i * (matcher.n + 1) + start, result, i, length= matcher.n, minimum, maximum, current, acc, fresh, next, found;
+   if (node.pure && (result= matcher.o[key])) return result;
    use(1);
-   if (t == N_SEQ) r= inter(fold(X, [s, s]), [s + X.L, s + X.L]);
-   else if (t == N_ALL) {
-      r= go(X.k[0], [s, s]);
-      for (i= 1; r.length && i < X.k.length; i++) r= inter(r, go(X.k[i], [s, s]));
+   if (type == N_SEQ) result= inter(fold(node, [start, start]), [start + node.L, start + node.L]);
+   else if (type == N_ALL) {
+      result= go(node.k[0], [start, start]);
+      for (i= 1; sizeOf(result) && i < sizeOf(node.k); i++) result= inter(result, go(node.k[i], [start, start]));
    }
-   else if (t == N_CAN || t == N_CANT) r= (go(X.k[0], [s, s]).length > 0) == (t == N_CAN)? [s, s] : [];
-   else if (t == N_WITH) r= inWith(X, s, go, X.k[0], [s, s]) || [];
+   else if (type == N_CAN || type == N_CANT) result= (go(node.k[0], [start, start]).length > 0) == (type == N_CAN)? [start, start] : [];
+   else if (type == N_WITH) result= inWith(node, start, go, node.k[0], [start, start]) || [];
    else {
       // REP
-      r= [];
-      mn= X.mn;
-      mx= X.mx;
-      if (mn === undefined) {
-         c= attempt(boundsAt, X, s);
-         if (c) {
-            mn= c[0];
-            mx= c[1];
+      result= [];
+      minimum= node.mn;
+      maximum= node.mx;
+      if (minimum === undefined) {
+         found= attempt(boundsAt, node, start);
+         if (found) {
+            minimum= found[0];
+            maximum= found[1];
          }
       }
-      if (mn === undefined);
-      else if (!X.k) {
-         if (s + mn <= n) r= [s + mn, mx < 0 || s + mx > n? n : s + mx];
+      if (minimum === undefined);
+      else if (!node.k) {
+         if (start + minimum <= length) result= [start + minimum, maximum < 0 || start + maximum > length? length : start + maximum];
       }
-      else if (X.run) {
-         c= runLen(X.k[0], s);
-         if (c >= mn) r= [s + mn, s + (mx < 0 || mx > c? c : mx)];
+      else if (node.run) {
+         found= runLen(node.k[0], start);
+         if (found >= minimum) result= [start + minimum, start + (maximum < 0 || maximum > found? found : maximum)];
       }
       else {
-         cur= [s, s];
+         current= [start, start];
          for (i= 0; ; i++) {
-            if (i >= mn) {
-               nw= minus(cur, r);
-               r= union(r, cur);
-               if (i > mn) cur= nw;
+            if (i >= minimum) {
+               fresh= minus(current, result);
+               result= union(result, current);
+               if (i > minimum) current= fresh;
             }
-            if ((mx >= 0 && i >= mx) || !cur.length) break;
+            if ((maximum >= 0 && i >= maximum) || !sizeOf(current)) break;
             use(1);
-            nxt= go(X.k[0], cur);
-            if (i < mn && sameSet(nxt, cur)) {
-               r= cur;
+            next= go(node.k[0], current);
+            if (i < minimum && sameSet(next, current)) {
+               result= current;
                break;
             }
-            cur= nxt;
+            current= next;
          }
       }
    }
-   if (X.pure) AM.o[k]= r;
-   return r;
+   if (node.pure) matcher.o[key]= result;
+   return result;
 }
 
 /* --- resolution --- */
 
 /* Path of the subject from the node where the match began. */
 function capPath() {
-   var r= [], c;
-   for (c= AM.c; c && c !== capBase; c= c.u) r.unshift(c.k);
-   return r;
+   var result= [], cell;
+   for (cell= matcher.c; cell && cell !== capBase; cell= cell.u) result.unshift(cell.k);
+   return result;
 }
 
-/* Record that keyed node X can span s..e (e a set) in a complete match; in
+/* Record that a keyed node can span start..ends (ends a set) in a complete match; in
  * the final pass, emit its capture instead.
  */
-function note(X, s, e) {
-   var sS;
-   if (!AM.f) X.rec.push(s, e);
-   else if (!X.done) {
-      X.done= 1;
+function note(node, start, ends) {
+   var savedSink;
+   if (!matcher.f) node.rec.push(start, ends);
+   else if (!node.done) {
+      node.done= 1;
       use(1, 96, 2);
-      if (!X.t) {
-         sS= sink;
-         sink= AM.s;
-         attempt(leafTest, X, s);
-         sink= sS;
+      if (!node.t) {
+         savedSink= sink;
+         sink= matcher.s;
+         attempt(leafTest, node, start);
+         sink= savedSink;
       }
-      else if (X.nm !== undefined) AM.s.push([X.nm, {path: capPath(), ofs: s, len: e[0] - s, lim: e[0]}]);
+      else if (node.nm !== undefined) matcher.s.push([node.nm, {path: capPath(), ofs: start, len: ends[0] - start, lim: ends[0]}]);
    }
 }
 
-/* Visit the tracked nodes below X using only starts in S and ends in E that
+/* Visit the tracked nodes below node using only the given starts and ends that
  * lie on complete matches.
  */
-function trace(X, S, E) {
-   var t= X.t, i, j, s, e, T;
-   if (X.A) S= inter(S, X.A);
-   use(S.length + 1);
-   if (!t) {
-      if (X.key) {
-         T= go(X, S, E);
-         for (i= 0; i < T.length; i+= 2) for (s= T[i]; s <= T[i + 1]; s++) note(X, s, [s + 1, s + 1]);
+function trace(node, starts, ends) {
+   var type= node.t, i, j, start, reach, set;
+   if (node.A) starts= inter(starts, node.A);
+   use(sizeOf(starts) + 1);
+   if (!type) {
+      if (node.key) {
+         set= go(node, starts, ends);
+         for (i= 0; i < sizeOf(set); i+= 2) for (start= set[i]; start <= set[i + 1]; start++) note(node, start, [start + 1, start + 1]);
       }
    }
-   else if (t == N_SEQ && !X.key) traceKids(X, S, E);
-   else if (t == N_SEQ || t == N_ALL || t == N_WITH)
-      for (i= 0; i < S.length; i+= 2)
-         for (s= S[i]; s <= S[i + 1]; s++) {
-            if (t == N_WITH) inWith(X, s, trace, X.k[0], [s, s], E);
+   else if (type == N_SEQ && !node.key) traceKids(node, starts, ends);
+   else if (type == N_SEQ || type == N_ALL || type == N_WITH)
+      for (i= 0; i < sizeOf(starts); i+= 2)
+         for (start= starts[i]; start <= starts[i + 1]; start++) {
+            if (type == N_WITH) inWith(node, start, trace, node.k[0], [start, start], ends);
             else {
-               e= t == N_ALL? one(X, s) : fold(X, [s, s]);
-               if (X.L !== undefined) e= inter(e, [s + X.L, s + X.L]);
-               e= inter(e, E);
-               if (e.length) {
-                  if (X.key) {
-                     note(X, s, e);
-                     traceKids(X, [s, s], e);
+               reach= type == N_ALL? one(node, start) : fold(node, [start, start]);
+               if (node.L !== undefined) reach= inter(reach, [start + node.L, start + node.L]);
+               reach= inter(reach, ends);
+               if (sizeOf(reach)) {
+                  if (node.key) {
+                     note(node, start, reach);
+                     traceKids(node, [start, start], reach);
                   }
-                  else for (j= 0; j < X.k.length; j++) trace(X.k[j], [s, s], e);
+                  else for (j= 0; j < sizeOf(node.k); j++) trace(node.k[j], [start, start], reach);
                }
             }
          }
 }
 
-function traceKids(X, S, E) {
-   var T= fold(X, S, E, 1), i;
-   for (i= 0; i < X.k.length; i++) trace(X.k[i], T[i], T[i + 1]);
+function traceKids(node, starts, ends) {
+   var trimmed= fold(node, starts, ends, 1), i;
+   for (i= 0; i < sizeOf(node.k); i++) trace(node.k[i], trimmed[i], trimmed[i + 1]);
 }
 
 /* Apply the preference keys in priority order, then emit the captures.
  * first, when given, is a key list that outranks the rest (regex root).
  */
-function resolve(root, E, first, mid) {
-   var K= AM.K, all= (first || []).concat(K[0], K[1], mid || [], K[2], K[3]), i, j, k, X, lo, hi, a, b, r, e;
+function resolve(root, ends, first, mid) {
+   var keyLists= matcher.K, all= (first || []).concat(keyLists[0], keyLists[1], mid || [], keyLists[2], keyLists[3]), i, j, kind, node, lowest, highest, metricLo, metricHi, records, endSet;
    function retrace() {
-      for (j= 0; j < all.length; j++) all[j].X.rec= [];
-      trace(root, AM.S || [0, 0], E);
+      for (j= 0; j < sizeOf(all); j++) all[j].X.rec= [];
+      trace(root, matcher.S || [0, 0], ends);
    }
-   for (j= 0; j < all.length; j++) all[j].X.A= all[j].X.L= undefined;
+   for (j= 0; j < sizeOf(all); j++) all[j].X.A= all[j].X.L= undefined;
    retrace();
-   for (i= 0; i < all.length; i++) {
-      k= all[i].m;
-      X= all[i].X;
-      r= X.rec;
-      lo= 1 / 0;
-      hi= -lo;
-      for (j= 0; j < r.length; j+= 2) {
-         e= r[j + 1];
-         a= b= r[j];
-         if (!k) a= b= Math.abs(a - X.near);
-         else if (k == 1) {
-            a= e[0] - r[j];
-            b= e[e.length - 1] - r[j];
-            if (X.lg) {
-               e= -a;
-               a= -b;
-               b= e;
+   for (i= 0; i < sizeOf(all); i++) {
+      kind= all[i].m;
+      node= all[i].X;
+      records= node.rec;
+      lowest= 1 / 0;
+      highest= -lowest;
+      for (j= 0; j < sizeOf(records); j+= 2) {
+         endSet= records[j + 1];
+         metricLo= metricHi= records[j];
+         if (!kind) metricLo= metricHi= Math.abs(metricLo - node.near);
+         else if (kind == 1) {
+            metricLo= endSet[0] - records[j];
+            metricHi= endSet[sizeOf(endSet) - 1] - records[j];
+            if (node.lg) {
+               endSet= -metricLo;
+               metricLo= -metricHi;
+               metricHi= endSet;
             }
          }
-         if (a < lo) lo= a;
-         if (b > hi) hi= b;
+         if (metricLo < lowest) lowest= metricLo;
+         if (metricHi > highest) highest= metricHi;
       }
-      if (lo < hi) {
-         if (!k) {
-            a= [];
-            if (lo) add(a, X.near - lo, X.near - lo);
-            add(a, X.near + lo, X.near + lo);
-            X.A= inter(X.A || [0, AM.n], a);
+      if (lowest < highest) {
+         if (!kind) {
+            metricLo= [];
+            if (lowest) add(metricLo, node.near - lowest, node.near - lowest);
+            add(metricLo, node.near + lowest, node.near + lowest);
+            node.A= inter(node.A || [0, matcher.n], metricLo);
          }
-         else if (k == 1) X.L= X.lg? -lo : lo;
-         else X.A= [lo, lo];
+         else if (kind == 1) node.L= node.lg? -lowest : lowest;
+         else node.A= [lowest, lowest];
          retrace();
       }
    }
    if (sink) {
-      AM.f= 1;
-      AM.s= sink;
-      trace(root, AM.S || [0, 0], E);
-      AM.f= 0;
+      matcher.f= 1;
+      matcher.s= sink;
+      trace(root, matcher.S || [0, 0], ends);
+      matcher.f= 0;
    }
 }
 
 /* Compare the current array with plain data: every element in "is" mode,
  * a prefix in "has" mode.
  */
-function litArray(d, v) {
-   var sP= nPath, i, r= mIs? v.length == d.length : v.length >= d.length;
-   use(d.length);
+function litArray(data, value) {
+   var savedPath= nodePath, i, result= isMode? sizeOf(value) == sizeOf(data) : sizeOf(value) >= sizeOf(data);
+   use(sizeOf(data));
    enter();
-   for (i= 0; r && i < d.length; i++) {
-      nPath= {u: sP, k: i};
-      nVal= elem(v, i);
-      r= match(d[i], 1);
+   for (i= 0; result && i < sizeOf(data); i++) {
+      nodePath= {u: savedPath, k: i};
+      nodeVal= elem(value, i);
+      result= match(data[i], 1);
    }
-   nPath= sP;
-   nVal= v;
+   nodePath= savedPath;
+   nodeVal= value;
    depth--;
-   return r;
+   return result;
 }
 
-/* Match the current node, an array or string v.
+/* Match the current node, an array or string value.
  * kind 0: spec is the element list of an escaped array.
  * kind 1: spec is plain data.
  * kind 2: spec is an ARRAY expression whose elements start at ofs.
- * kind 3: spec is the regex of a STR expression; v is a string.
+ * kind 3: spec is the regex of a STR expression; value is a string.
  */
-function arrayMatch(spec, v, kind, ofs) {
-   var sA= AM, sR= mRx, root, R, E, r, a= v, i, n;
-   if (kind == 1) return litArray(spec, v);
+function arrayMatch(spec, value, kind, ofs) {
+   var savedMatcher= matcher, savedRx= rxMode, root, rxRoot, ends, result, subject= value, i, length;
+   if (kind == 1) return litArray(spec, value);
    enter();
    if (kind == 3) {
-      a= chars(v);
-      for (i= 0; i < a.length; i++) a[i]= codeOf(a[i]);
+      subject= chars(value);
+      for (i= 0; i < sizeOf(subject); i++) subject[i]= codeOf(subject[i]);
    }
-   n= a.length;
+   length= sizeOf(subject);
    use(4, 256, 4);
-   AM= {a: a, n: n, c: nPath, m: {}, o: {}, i: 0, p: "", q: 0, K: [[], [], [], []], g: a[META] && a[META].d};
-   mRx= kind == 3;
+   matcher= {a: subject, n: length, c: nodePath, m: {}, o: {}, i: 0, p: "", q: 0, K: [[], [], [], []], g: subject[META] && subject[META].d};
+   rxMode= kind == 3;
    root= {t: N_SEQ};
    if (kind == 3) {
-      R= {t: N_SEQ, k: [prep(spec, 1)], key: 1, lg: true};
-      root.k= [wild(0, -1), R];
+      rxRoot= {t: N_SEQ, k: [prep(spec, 1)], key: 1, lg: true};
+      root.k= [wild(0, -1), rxRoot];
    }
    else root.k= kind? [wild(ofs, ofs)].concat(kids(spec, 2, 1)) : kids(spec, 0, 1);
-   E= !kind && mIs? [n, n] : [0, n];
-   r= inter(go(root, [0, 0]), E).length > 0;
-   if (r && sink && AM.K[2].length + AM.K[3].length)
-      resolve(root, E, R && [{X: R, m: 2}], R && [{X: R, m: 1}]);
-   AM= sA;
-   mRx= sR;
+   ends= !kind && isMode? [length, length] : [0, length];
+   result= inter(go(root, [0, 0]), ends).length > 0;
+   if (result && sink && sizeOf(matcher.K[2]) + sizeOf(matcher.K[3]))
+      resolve(root, ends, rxRoot && [{X: rxRoot, m: 2}], rxRoot && [{X: rxRoot, m: 1}]);
+   matcher= savedMatcher;
+   rxMode= savedRx;
    depth--;
-   return r;
+   return result;
 }
 
 
@@ -1555,144 +1610,144 @@ function arrayMatch(spec, v, kind, ofs) {
  * array is the current node itself; otherwise it stands in a namespace of its
  * own.  fn(i) is called with the node positioned.
  */
-function each(a, own, fn) {
-   var sN= nNs, sP= nPath, sV= nVal, i;
-   use(a.length);
-   if (!own) nNs= new Ns(a, K_NODE);
-   for (i= 0; i < a.length; i++) {
-      nPath= {u: own? sP : null, k: i};
-      nVal= elem(a, i);
+function each(array, own, fn) {
+   var savedNs= nodeNs, savedPath= nodePath, savedVal= nodeVal, i;
+   use(sizeOf(array));
+   if (!own) nodeNs= new Ns(array, K_NODE);
+   for (i= 0; i < sizeOf(array); i++) {
+      nodePath= {u: own? savedPath : null, k: i};
+      nodeVal= elem(array, i);
       fn(i);
    }
-   nNs= sN; nPath= sP; nVal= sV;
+   nodeNs= savedNs; nodePath= savedPath; nodeVal= savedVal;
 }
 
 /* The array operand of an iteration function: argument i, or the current node. */
-function arrayArg(e, i) {
-   var v= e.length > i? av(e, i, "y") : nVal;
-   if (!isArr(v)) fail(RUNTIME, "Expected an array");
-   return v;
+function arrayArg(expr, index) {
+   var value= sizeOf(expr) > index? av(expr, index, "y") : nodeVal;
+   if (!isArr(value)) fail(RUNTIME, E_TYPE);
+   return value;
 }
 
 /* Optional operand i, defaulting to the current node, which must exist. */
-function operand(e, i, ch) {
-   var v;
-   if (e.length > i) return av(e, i, ch || "v");
-   v= nVal;
+function operand(expr, index, argClass) {
+   var value;
+   if (sizeOf(expr) > index) return av(expr, index, argClass || "v");
+   value= nodeVal;
    lastLit= 0;
-   if (v === undefined || (ch && !(typeOf(v) & masks[ch]))) fail(RUNTIME, "Current node has the wrong type");
-   return v;
+   if (value === undefined || (argClass && !(typeOf(value) & masks[argClass]))) fail(RUNTIME, E_TYPE);
+   return value;
 }
 
-function exec(e) {
-   var sA= at, ent, id, n= e.length, r, i, v, x, sO, sN, sP, sV, ks;
-   at= e;
-   ent= entry(e, 0);
-   id= ent.i;
+function exec(expr) {
+   var savedDir= currentDir, def, opcode, length= sizeOf(expr), result, i, value, temp, savedOver, savedNs, savedPath, savedVal, keyList;
+   currentDir= expr;
+   def= entry(expr, 0);
+   opcode= def.i;
    enter();
-   check(e, ent);
+   check(expr, def);
    use(1);
-   if (id > X_NODE && id < X_CAPTURE) {
-      if (id > X_WITH) fail(INVALID, "Sequence test where a single node is expected");
-      r= !!tryMatch(e, 0);
+   if (opcode > X_NODE && opcode < X_CAPTURE) {
+      if (opcode > X_WITH) fail(INVALID, E_CONTEXT);
+      result= !!tryMatch(expr, 0);
    }
-   else switch (id) {
+   else switch (opcode) {
    case X_EX:
-      x= macro(e);
-      if (x.k == X_ACT || x.k == X_REG) fail(INVALID, "Macro expanded in the wrong context");
-      r= x.k == X_VAL? val(x.b) : !!tryMatch(x.b, 0);
+      temp= macro(expr);
+      if (temp.k == X_ACT || temp.k == X_REG) fail(INVALID, E_CONTEXT);
+      result= temp.k == X_VAL? val(temp.b) : !!tryMatch(temp.b, 0);
       break;
    case X_CAP:
    case X_TEMP:
    case X_STASH:
    case X_CONST:
    case X_NODE:
-      r= fetch(pathOf(e, id));
-      x= stepArr && getM(stepArr, stepKey);
+      result= fetch(pathOf(expr, opcode));
+      temp= stepArray && getM(stepArray, stepKey);
       depth--;
-      at= sA;
-      rm= x || 0;
-      return r;
+      currentDir= savedDir;
+      refMeta= temp || 0;
+      return result;
    case X_CAPTURE:
-      r= tryMatch(e[1], 1);
+      result= tryMatch(expr[1], 1);
       break;
    case X_DATA:
-      r= e[1];
+      result= expr[1];
       break;
    case X_LOCAL:
-      sO= tOver; sN= nNs; sP= nPath; sV= nVal;
-      bind(e, 2);
-      r= val(e[1]);
-      tOver= sO; nNs= sN; nPath= sP; nVal= sV;
+      savedOver= tempOver; savedNs= nodeNs; savedPath= nodePath; savedVal= nodeVal;
+      bind(expr, 2);
+      result= val(expr[1]);
+      tempOver= savedOver; nodeNs= savedNs; nodePath= savedPath; nodeVal= savedVal;
       break;
    case X_ACT:
    case X_VAL:
-      r= new Macro(id, e[1]);
+      result= new Macro(opcode, expr[1]);
       break;
    case X_PAT:
    case X_REG:
-      r= new Macro(id, n == 2? e[1] : [X_SEQ].concat(e.slice(1)));
+      result= new Macro(opcode, length == 2? expr[1] : [X_SEQ].concat(expr.slice(1)));
       break;
    case X_NOT:
    case X_AND:
    case X_OR:
-      for (i= 1, r= id == X_AND; i < n && r == (id == X_AND); i++) r= av(e, i, "b");
-      if (id == X_NOT) r= !r;
+      for (i= 1, result= opcode == X_AND; i < length && result == (opcode == X_AND); i++) result= av(expr, i, "b");
+      if (opcode == X_NOT) result= !result;
       break;
    case X_CASE:
-      for (i= 1; i + 1 < n && !tryMatch(e[i], 0); i+= 2);
-      if (i + 1 < n) r= val(e[i + 1]);
-      else if (i < n) r= val(e[i]);
-      else fail(RUNTIME, "No CASE condition matched");
+      for (i= 1; i + 1 < length && !tryMatch(expr[i], 0); i+= 2);
+      if (i + 1 < length) result= val(expr[i + 1]);
+      else if (i < length) result= val(expr[i]);
+      else fail(RUNTIME, E_FAIL);
       break;
    case X_FAIL:
-      fail(RUNTIME, "FAIL");
+      fail(RUNTIME, E_FAIL);
    case X_CURPROP:
-      r= nPath? nPath.k : null;
+      result= nodePath? nodePath.k : null;
       break;
    case X_LENGTH:
-      v= operand(e, 1, "t");
-      r= isArr(v)? v.length : strLen(v);
+      value= operand(expr, 1, "t");
+      result= isArr(value)? sizeOf(value) : strLen(value);
       break;
    case X_MAP:
-      v= arrayArg(e, 2);
-      use(v.length, v.length * 8 + 32, 1);
-      r= [];
-      each(v, n < 3, function(i) {
-         r[i]= val(e[1]);
+      value= arrayArg(expr, 2);
+      use(sizeOf(value), sizeOf(value) * 8 + 32, 1);
+      result= [];
+      each(value, length < 3, function(i) {
+         result[i]= val(expr[1]);
       });
-      if (v[META]) mapMeta(v, r);
+      if (value[META]) mapMeta(value, result);
       break;
    case X_FILTER:
-      v= arrayArg(e, 2);
-      use(v.length, v.length * 8 + 32, 1);
-      r= [];
-      x= [];
-      each(v, n < 3, function(i) {
-         if (tryMatch(e[1], 0)) {
-            r.push(nVal);
-            x.push(i);
+      value= arrayArg(expr, 2);
+      use(sizeOf(value), sizeOf(value) * 8 + 32, 1);
+      result= [];
+      temp= [];
+      each(value, length < 3, function(i) {
+         if (tryMatch(expr[1], 0)) {
+            result.push(nodeVal);
+            temp.push(i);
          }
       });
-      if (v[META]) pickMeta(v, r, x);
+      if (value[META]) pickMeta(value, result, temp);
       break;
    case X_REDUCE:
-      r= val(e[3]);
-      v= arrayArg(e, 4);
-      sO= tOver;
-      each(v, n < 5, function() {
-         tOver= {k: String(e[2]), v: r, u: sO};
-         r= val(e[1]);
+      result= val(expr[3]);
+      value= arrayArg(expr, 4);
+      savedOver= tempOver;
+      each(value, length < 5, function() {
+         tempOver= {k: String(expr[2]), v: result, u: savedOver};
+         result= val(expr[1]);
       });
-      tOver= sO;
+      tempOver= savedOver;
       break;
    default:
-      r= execMore(e, id, n);
+      result= execMore(expr, opcode, length);
    }
    depth--;
-   at= sA;
-   rm= 0;
-   return r;
+   currentDir= savedDir;
+   refMeta= 0;
+   return result;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1702,344 +1757,329 @@ function exec(e) {
 /* Compare strings by code point.  UTF-16 order differs only between
  * surrogates and U+E000..U+FFFF, so those units are remapped.
  */
-function strCmp(a, b) {
-   var i= 0, n= a.length < b.length? a.length : b.length, x, y;
-   use(n / 8 + 1);
-   while (i < n && a.charCodeAt(i) == b.charCodeAt(i)) i++;
-   if (i == n) return a.length - b.length;
-   x= a.charCodeAt(i);
-   y= b.charCodeAt(i);
-   if (x > 0xD7FF) x+= x < 0xE000? 0x2000 : -0x800;
-   if (y > 0xD7FF) y+= y < 0xE000? 0x2000 : -0x800;
-   return x - y;
+function strCmp(left, right) {
+   var i= 0, common= sizeOf(left) < sizeOf(right)? sizeOf(left) : sizeOf(right), unitA, unitB;
+   use(common / 8 + 1);
+   while (i < common && left.charCodeAt(i) == right.charCodeAt(i)) i++;
+   if (i == common) return sizeOf(left) - sizeOf(right);
+   unitA= left.charCodeAt(i);
+   unitB= right.charCodeAt(i);
+   if (unitA > 0xD7FF) unitA+= unitA < 0xE000? 0x2000 : -0x800;
+   if (unitB > 0xD7FF) unitB+= unitB < 0xE000? 0x2000 : -0x800;
+   return unitA - unitB;
 }
 
 /* Three-way comparison of two values of the same comparable type. */
-function cmp(a, b) {
-   var t= typeOf(a), i, r;
-   if (t != typeOf(b) || !(t & (T_BOOL | T_NUM | T_STR | T_ARR | T_DATE))) fail(RUNTIME, "Values cannot be compared");
-   if (t == T_STR) return strCmp(a, b);
-   if (t == T_DATE) return dateCmp(a, b);
-   if (t != T_ARR) return a < b? -1 : a > b? 1 : 0;
-   use(a.length);
-   for (i= 0; i < a.length && i < b.length; i++)
-      if ((r= cmp(elem(a, i), elem(b, i)))) return r;
-   return a.length - b.length;
+function cmp(left, right) {
+   var type= typeOf(left), i, result;
+   if (type != typeOf(right) || !(type & (T_BOOL | T_NUM | T_STR | T_ARR | T_DATE))) fail(RUNTIME, E_TYPE);
+   if (type == T_STR) return strCmp(left, right);
+   if (type == T_DATE) return dateCmp(left, right);
+   if (type != T_ARR) return left < right? -1 : left > right? 1 : 0;
+   use(sizeOf(left));
+   for (i= 0; i < sizeOf(left) && i < sizeOf(right); i++)
+      if ((result= cmp(elem(left, i), elem(right, i)))) return result;
+   return sizeOf(left) - sizeOf(right);
 }
 
-/* Static agreement of argument types: the pre-evaluation types of e[i..]
+/* Static agreement of argument types: the pre-evaluation types of expr[index..]
  * must share a member of mask.
  */
-function agree(e, i, mask) {
-   for (; i < e.length; i++) mask&= pre(e[i]);
-   if (!mask) fail(INVALID, "Argument types can never agree");
+function agree(expr, index, mask) {
+   for (; index < sizeOf(expr); index++) mask&= pre(expr[index]);
+   if (!mask) fail(INVALID, E_TYPE);
 }
 
 /* A numeric result must be finite, and must not have underflowed to zero. */
-function fin(r, nonzero) {
-   if (!isFinite(r) || (nonzero && !r)) fail(RUNTIME, "Numeric result out of range");
-   return r;
+function fin(result, nonzero) {
+   if (!isFinite(result) || (nonzero && !result)) fail(RUNTIME, E_MATH);
+   return result;
 }
 
-/* Resolve ofs/len/lim options against a length L.  Returns [ofs, lim].
- * lit says the options were all literal, which makes an inconsistency
+/* Resolve ofs/len/lim options against a length.  Returns [ofs, lim].
+ * literal says the options were all literal, which makes an inconsistency
  * between them INVALID_GRAFT unless a negative alias was involved.
  */
-function span(c, L, lit) {
-   var o= get(c, "ofs"), n= get(c, "len"), m= get(c, "lim");
-   if (o === undefined && n === undefined && m === undefined) fault("One of ofs, len, lim is required", lit);
-   if (o < 0) {
-      o+= L;
-      lit= 0;
+function span(config, length, literal) {
+   var ofs= get(config, "ofs"), len= get(config, "len"), lim= get(config, "lim");
+   if (ofs === undefined && len === undefined && lim === undefined) fault(E_OPTION, literal);
+   if (ofs < 0) {
+      ofs+= length;
+      literal= 0;
    }
-   if (o !== undefined && n !== undefined && m !== undefined) {
-      if (o + n != m) fault("ofs + len must equal lim", lit);
+   if (ofs !== undefined && len !== undefined && lim !== undefined) {
+      if (ofs + len != lim) fault(E_VALUE, literal);
    }
-   else if (o === undefined) {
-      if (m === undefined) m= n;
-      o= n === undefined? 0 : m - n;
+   else if (ofs === undefined) {
+      if (lim === undefined) lim= len;
+      ofs= len === undefined? 0 : lim - len;
    }
-   else if (m === undefined) {
-      if (n === undefined) lit= 0;
-      m= n === undefined? L : o + n;
+   else if (lim === undefined) {
+      if (len === undefined) literal= 0;
+      lim= len === undefined? length : ofs + len;
    }
-   if (o > m || o < 0) fault("Invalid span", lit);
-   if (m > L) fail(RUNTIME, "Span is outside the target");
-   return [o, m];
+   if (ofs > lim || ofs < 0) fault(E_VALUE, literal);
+   if (lim > length) fail(RUNTIME, E_VALUE);
+   return [ofs, lim];
 }
 
 /* Is the options source entirely literal for the purposes of span()? */
-function litSpan(s) {
-   var t= typeOf(s);
-   return t == T_OBJ? !(isDir(get(s, "ofs")) || isDir(get(s, "len")) || isDir(get(s, "lim")))
-      : t != T_ARR || (escaped(s) && !isDir(s[0][0]) && !isDir(s[0][1]));
+function litSpan(source) {
+   var type= typeOf(source);
+   return type == T_OBJ? !(isDir(get(source, "ofs")) || isDir(get(source, "len")) || isDir(get(source, "lim")))
+      : type != T_ARR || (escaped(source) && !isDir(source[0][0]) && !isDir(source[0][1]));
 }
 
 var spanSpec= {ofs: "i", len: "u", lim: "u", path: "y"};
 
 /* Evaluate span options in any of their forms into an options object. */
-function spanOpts(src, L0) {
-   var c= opts(src, spanSpec), t= typeOf(c);
-   if (t == T_NUM) {
-      if (!isInt(c)) fault("Offset must be an integer");
-      c= {ofs: c};
+function spanOpts(src) {
+   var config= opts(src, spanSpec), type= typeOf(config);
+   if (type == T_NUM) {
+      if (!isInt(config)) fault(E_TYPE);
+      config= {ofs: config};
    }
-   else if (t == T_ARR) {
-      if (c.length != 2 || !isInt(c[0]) || !isInt(c[1])) fault("Span array must be two integers", litSpan(src));
-      c= c[1] < 0? {ofs: c[0], lim: c[1]} : {ofs: c[0], len: c[1]};
-      c.neg= c.lim !== undefined;
+   else if (type == T_ARR) {
+      if (sizeOf(config) != 2 || !isInt(config[0]) || !isInt(config[1])) fault(E_TYPE, litSpan(src));
+      config= config[1] < 0? {ofs: config[0], lim: config[1]} : {ofs: config[0], len: config[1]};
+      config.neg= config.lim !== undefined;
    }
-   else if (t != T_OBJ) fault("Invalid span options");
-   return c;
+   else if (type != T_OBJ) fault(E_OPTION);
+   return config;
 }
 
-/* Take elements o..m of a string or array. */
-function cut(v, o, m) {
-   var r;
-   if (typeof v == "string") {
-      if (!surrogate.test(v)) return v.substring(o, m);
-      use(m - o, (m - o) * 4);
-      return chars(v).slice(o, m).join("");
+/* Take elements from..to of a string or array. */
+function cut(value, from, to) {
+   var result;
+   if (isStr(value)) {
+      if (!surrogate.test(value)) return value.substring(from, to);
+      use(to - from, (to - from) * 4);
+      return chars(value).slice(from, to).join("");
    }
-   use(m - o, (m - o) * 8 + 32, 1);
-   for (r= o; r < m; r++) elem(v, r);
-   r= v.slice(o, m);
-   if (v[META]) sliceMeta(v, r, o, m);
-   return r;
+   use(to - from, (to - from) * 8 + 32, 1);
+   for (result= from; result < to; result++) elem(value, result);
+   result= value.slice(from, to);
+   if (value[META]) sliceMeta(value, result, from, to);
+   return result;
 }
 
-function slice(e) {
-   var src= e[1], c, v, p, t, L;
-   // literal forms are checked before the source operand is evaluated
-   t= typeOf(src);
-   if (t == T_ARR && escaped(src)) {
-      if (src[0].length != 2) fail(INVALID, "Span array must be two integers");
-      chk(src[0][0], "i");
-      chk(src[0][1], "i");
+function slice(expr) {
+   var src= expr[1], config= spanOpts(src), value, part, type, length;
+   // literal options are checked against each other before the source is evaluated
+   if (litSpan(src) && !config.neg && !(config.ofs < 0)) span(config, 1 / 0, 1);
+   value= sizeOf(expr) > 2? val(expr[2]) : nodeVal;
+   if (value === undefined) fail(RUNTIME, E_PATH);
+   if ((part= get(config, "path")) !== undefined) {
+      value= walk(value, part);
+      if (value === undefined) fail(RUNTIME, E_PATH);
    }
-   else if (!isDir(src) && t != T_OBJ) chk(src, "i");
-   if (t == T_OBJ && litSpan(src)) {
-      c= {};
-      for (p in spanSpec) if (owns(src, p) && p != "path") c[p]= src[p];
-      chk(get(src, "ofs") === undefined? 0 : src.ofs, "i");
-      if (get(src, "len") !== undefined) chk(src.len, "u");
-      if (get(src, "lim") !== undefined) chk(src.lim, "u");
-      if (!(c.ofs < 0)) span(c, 1 / 0, 1);
-   }
-   c= spanOpts(src);
-   v= e.length > 2? val(e[2]) : nVal;
-   if (v === undefined) fail(RUNTIME, "Current node does not exist");
-   if ((p= get(c, "path")) !== undefined) {
-      v= walk(v, p);
-      if (v === undefined) fail(RUNTIME, "Path does not exist");
-   }
-   t= typeOf(v);
-   if (!(t & (T_STR | T_ARR))) fail(RUNTIME, "Expected a string or array");
-   L= t == T_STR? strLen(v) : v.length;
-   if (c.neg) c.lim+= L;
-   p= span(c, L, litSpan(src) && !c.neg);
-   return cut(v, p[0], p[1]);
+   type= typeOf(value);
+   if (!(type & (T_STR | T_ARR))) fail(RUNTIME, E_TYPE);
+   length= type == T_STR? strLen(value) : sizeOf(value);
+   if (config.neg) config.lim+= length;
+   part= span(config, length, litSpan(src) && !config.neg);
+   return cut(value, part[0], part[1]);
 }
 
-/* Decide membership of code point c in the set described by a CHARS
- * expression.  Items are processed in order; the last one covering c wins.
+/* Decide membership of a code point in the set described by a CHARS
+ * expression.  Items are processed in order; the last one covering it wins.
  */
-function charSet(e, c) {
-   var i, n= e.length, inc= true, r= e[1] === false, s, t, lo, hi, v, j;
-   use(n);
-   function single(x) {
-      var t= typeOf(x);
-      return t == T_NULL? 0x10FFFF : t == T_NUM? x : t == T_STR && strLen(x) == 1? codeOf(x) : -1;
+function charSet(expr, code) {
+   var i, length= sizeOf(expr), include= true, result= expr[1] === false, item, type, lo, hi, value, j;
+   use(length);
+   function single(item) {
+      var type= typeOf(item);
+      return type == T_NULL? 0x10FFFF : type == T_NUM? item : type == T_STR && strLen(item) == 1? codeOf(item) : -1;
    }
-   for (i= 1; i < n; i++) {
-      s= e[i];
-      t= typeOf(s);
-      if (t == T_BOOL) inc= s;
-      else if (isDir(s)) {
-         v= val(s);
-         if (typeof v == "string") {
-            v= chars(v);
-            for (j= 0; j < v.length; j++) if (codeOf(v[j]) === c) r= inc;
+   for (i= 1; i < length; i++) {
+      item= expr[i];
+      type= typeOf(item);
+      if (type == T_BOOL) include= item;
+      else if (isDir(item)) {
+         value= val(item);
+         if (isStr(value)) {
+            value= chars(value);
+            for (j= 0; j < sizeOf(value); j++) if (codeOf(value[j]) === code) result= include;
          }
-         else if (v instanceof Macro && v.k == X_REG && isDir(v.b) && entry(v.b, 0).i == X_CHARS) {
-            if (charSet(v.b, c)) r= inc;
+         else if (value instanceof Macro && value.k == X_REG && isDir(value.b) && entry(value.b, 0).i == X_CHARS) {
+            if (charSet(value.b, code)) result= include;
          }
-         else fail(RUNTIME, "Invalid CHARS operand");
+         else fail(RUNTIME, E_CONTEXT);
       }
-      else if (t == T_STR && strLen(s) != 1) {
-         v= chars(s);
-         for (j= 0; j < v.length; j++) if (codeOf(v[j]) === c) r= inc;
+      else if (type == T_STR && strLen(item) != 1) {
+         value= chars(item);
+         for (j= 0; j < sizeOf(value); j++) if (codeOf(value[j]) === code) result= include;
       }
       else {
-         if (!(t & (T_STR | T_NULL)) && !(isInt(s) && s >= 0 && s <= 0x10FFFF)) fail(INVALID, "Invalid CHARS operand");
-         lo= hi= single(s);
-         if (i + 1 < n && !isDir(e[i + 1]) && typeOf(e[i + 1]) != T_BOOL && (hi= single(e[i + 1])) >= 0
-               && (isInt(e[i + 1])? e[i + 1] <= 0x10FFFF : 1)) {
+         if (!(type & (T_STR | T_NULL)) && !(isInt(item) && item >= 0 && item <= 0x10FFFF)) fail(INVALID, E_CONTEXT);
+         lo= hi= single(item);
+         if (i + 1 < length && !isDir(expr[i + 1]) && typeOf(expr[i + 1]) != T_BOOL && (hi= single(expr[i + 1])) >= 0
+               && (isInt(expr[i + 1])? expr[i + 1] <= 0x10FFFF : 1)) {
             i++;
-            if (hi < lo) fail(INVALID, "CHARS range is not ascending");
+            if (hi < lo) fail(INVALID, E_VALUE);
          }
          else hi= lo;
-         if (c >= lo && c <= hi) r= inc;
+         if (code >= lo && code <= hi) result= include;
       }
    }
-   return r;
+   return result;
 }
 
-function inChars(e, v) {
-   var c= typeof v == "string"? (strLen(v) == 1? codeOf(v) : -2) : isInt(v)? v : -2;
-   return charSet(e, c) && c >= 0;
+function inChars(expr, value) {
+   var code= isStr(value)? (strLen(value) == 1? codeOf(value) : -2) : isInt(value)? value : -2;
+   return charSet(expr, code) && code >= 0;
 }
 
-function execMore(e, id, n) {
-   var r, v, x, i, t, ks, a, b;
-   switch (id) {
+function execMore(expr, opcode, length) {
+   var result, value, temp, i, type, keyList, left, right;
+   switch (opcode) {
    case X_CASTBOOL:
-      v= operand(e, 1);
-      r= v === true || v === 1 || v === "true"? true : v === false || v === 0 || v === "false"? false
-         : fault("Value cannot be cast to boolean");
+      value= operand(expr, 1);
+      result= value === true || value === 1 || value === "true"? true : value === false || value === 0 || value === "false"? false
+         : fault(E_TYPE);
       break;
    case X_CASTNUM:
-      v= operand(e, 1);
-      if (typeof v == "string") {
-         if (!numberSyntax.test(v)) fault("Not a number");
-         use(v.length);
-         r= fin(+v, /[1-9]/.test(v.replace(/[eE].*/, "")));
+      value= operand(expr, 1);
+      if (isStr(value)) {
+         if (!numberSyntax.test(value)) fault(E_TYPE);
+         use(sizeOf(value));
+         result= fin(+value, /[1-9]/.test(value.replace(/[eE].*/, "")));
       }
-      else if (typeof v == "number") r= v;
-      else fault("Value cannot be cast to a number");
+      else if (isNum(value)) result= value;
+      else fault(E_TYPE);
       break;
    case X_CASTSTR:
-      v= operand(e, 1);
-      t= typeOf(v);
-      r= t == T_STR? v : t == T_BOOL? String(v) : t == T_NUM? numStr(v) : t == T_DATE? dateStr(v)
-         : fault("Value cannot be cast to a string");
+      value= operand(expr, 1);
+      type= typeOf(value);
+      result= type == T_STR? value : type == T_BOOL? String(value) : type == T_NUM? numStr(value) : type == T_DATE? dateStr(value)
+         : fault(E_TYPE);
       break;
    case X_CASTDATE:
-      r= castDate(operand(e, 1));
+      result= castDate(operand(expr, 1));
       break;
    case X_PROPS:
    case X_PROPV:
-      v= operand(e, 1, "o");
-      ks= keys(v);
-      use(ks.length * 4, ks.length * 24 + 32, ks.length + 1);
-      ks.sort(strCmp);
-      r= ks;
-      if (id == X_PROPV) for (r= [], i= 0; i < ks.length; i++) r.push([ks[i], get(v, ks[i])]);
+      value= operand(expr, 1, "o");
+      keyList= keys(value);
+      use(sizeOf(keyList) * 4, sizeOf(keyList) * 24 + 32, sizeOf(keyList) + 1);
+      keyList.sort(strCmp);
+      result= keyList;
+      if (opcode == X_PROPV) for (result= [], i= 0; i < sizeOf(keyList); i++) result.push([keyList[i], get(value, keyList[i])]);
       break;
    case X_MKOBJ:
-      v= av(e, 1, "w");
-      r= {};
-      if (v) {
-         use(v.length, v.length * 16 + 32, 1);
-         for (i= 0; i < v.length; i++) {
-            x= elem(v, i);
-            if (x !== null) {
-               if (!isArr(x) || x.length != 2 || typeof x[0] != "string") fail(RUNTIME, "MKOBJ requires [name, value] elements");
-               set(r, x[0], x[1]);
+      value= av(expr, 1, "w");
+      result= {};
+      if (value) {
+         use(sizeOf(value), sizeOf(value) * 16 + 32, 1);
+         for (i= 0; i < sizeOf(value); i++) {
+            temp= elem(value, i);
+            if (temp !== null) {
+               if (!isArr(temp) || sizeOf(temp) != 2 || !isStr(temp[0])) fail(RUNTIME, E_TYPE);
+               set(result, temp[0], temp[1]);
             }
          }
       }
-      for (i= 2; i < n; i+= 2) {
-         x= av(e, i, "s");
-         set(r, x, val(e[i + 1]));
+      for (i= 2; i < length; i+= 2) {
+         temp= av(expr, i, "s");
+         set(result, temp, val(expr[i + 1]));
       }
       break;
    case X_SLICE:
-      r= slice(e);
+      result= slice(expr);
       break;
    case X_CONCAT:
-      agree(e, 1, T_STR | T_ARR);
-      x= [];
-      for (i= 1; i < n; i++) {
-         v= av(e, i, "t");
-         if (i > 1 && typeOf(v) != t) fail(RUNTIME, "CONCAT arguments must have one type");
-         t= typeOf(v);
-         x.push(v);
+      agree(expr, 1, T_STR | T_ARR);
+      temp= [];
+      for (i= 1; i < length; i++) {
+         value= av(expr, i, "t");
+         if (i > 1 && typeOf(value) != type) fail(RUNTIME, E_TYPE);
+         type= typeOf(value);
+         temp.push(value);
       }
-      if (t == T_STR) {
-         r= x.join("");
-         use(r.length / 8 + n, r.length * 2);
+      if (type == T_STR) {
+         result= temp.join("");
+         use(sizeOf(result) / 8 + length, sizeOf(result) * 2);
       }
-      else r= concatArrays(x);
+      else result= concatArrays(temp);
       break;
    case X_SPLIT:
-      r= split(e);
+      result= split(expr);
       break;
    case X_JOIN:
-      r= join(splitSpec(e[1]), e.length > 2? av(e, 2, "y") : operand(e, 2, "y"));
+      result= join(splitSpec(expr[1]), sizeOf(expr) > 2? av(expr, 2, "y") : operand(expr, 2, "y"));
       break;
    case X_LESS:
    case X_LESSEQ:
-      agree(e, 1, T_BOOL | T_NUM | T_STR | T_ARR | T_DATE);
-      a= n > 2? av(e, 1, "v") : operand(e, 9);
-      b= av(e, n - 1, "v");
-      r= cmp(a, b);
-      r= id == X_LESS? r < 0 : r <= 0;
+      agree(expr, 1, T_BOOL | T_NUM | T_STR | T_ARR | T_DATE);
+      left= length > 2? av(expr, 1, "v") : operand(expr, 9);
+      right= av(expr, length - 1, "v");
+      result= cmp(left, right);
+      result= opcode == X_LESS? result < 0 : result <= 0;
       break;
    case X_ADD:
    case X_MUL:
-      if (n == 2) {
-         chk(e[1], "y");
-         x= av(e, 1, "y");
+      if (length == 2) {
+         chk(expr[1], "y");
+         temp= av(expr, 1, "y");
       }
       else {
-         for (i= 1; i < n; i++) chk(e[i], "z");
-         for (x= [], i= 1; i < n; i++) x.push(av(e, i, "z"));
+         for (i= 1; i < length; i++) chk(expr[i], "z");
+         for (temp= [], i= 1; i < length; i++) temp.push(av(expr, i, "z"));
       }
-      use(x.length);
-      r= id == X_ADD? 0 : 1;
-      t= 1;
-      for (i= 0; i < x.length; i++) {
-         v= elem(x, i);
-         if (v !== null) {
-            if (typeof v != "number") fail(RUNTIME, "Expected a number or null");
-            if (!v) t= 0;
-            r= fin(id == X_ADD? r + v : r * v, id == X_MUL && t);
+      use(sizeOf(temp));
+      result= opcode == X_ADD? 0 : 1;
+      type= 1;
+      for (i= 0; i < sizeOf(temp); i++) {
+         value= elem(temp, i);
+         if (value !== null) {
+            if (!isNum(value)) fail(RUNTIME, E_TYPE);
+            if (!value) type= 0;
+            result= fin(opcode == X_ADD? result + value : result * value, opcode == X_MUL && type);
          }
       }
       break;
    case X_SUB:
-      r= fin(av(e, 1, "n") - av(e, 2, "n"));
+      result= fin(av(expr, 1, "n") - av(expr, 2, "n"));
       break;
    case X_DIV:
    case X_MOD:
-      a= av(e, 1, "n");
-      b= av(e, 2, "n");
-      if (!b) fail(RUNTIME, "Division by zero");
-      r= id == X_DIV? fin(a / b, a) : fin(a - b * Math.floor(a / b));
-      if (id == X_MOD && r && (r < 0) != (b < 0)) r+= b;
-      if (id == X_MOD && Math.abs(r) >= Math.abs(b)) r= 0;
+      left= av(expr, 1, "n");
+      right= av(expr, 2, "n");
+      if (!right) fail(RUNTIME, E_MATH);
+      result= opcode == X_DIV? fin(left / right, left) : fin(left - right * Math.floor(left / right));
+      if (opcode == X_MOD && result && (result < 0) != (right < 0)) result+= right;
+      if (opcode == X_MOD && Math.abs(result) >= Math.abs(right)) result= 0;
       break;
    case X_POW:
-      a= av(e, 1, "n");
-      x= lastLit;
-      b= n > 2? av(e, 2, "n") : operand(e, 9, "n");
-      if (a < 0) fault("POW domain error", x);
-      if (!a && b < 0) fault("POW domain error", x && lastLit);
-      if (isInt(a) && isInt(b) && b >= 0) {
+      left= av(expr, 1, "n");
+      temp= lastLit;
+      right= length > 2? av(expr, 2, "n") : operand(expr, 9, "n");
+      if (left < 0) fault(E_MATH, temp);
+      if (!left && right < 0) fault(E_MATH, temp && lastLit);
+      if (isInt(left) && isInt(right) && right >= 0) {
          // exact while the product stays within 2^53
-         use(b > 64? 64 : b);
-         for (r= 1, i= 0; i < b && r <= 9007199254740992 && (a > 1 || !i); i++) r*= a;
-         if (r > 9007199254740992 || i < b && a > 1) r= Math.pow(a, b);
-         else if (i < b) r= a? 1 : 0;
+         use(right > 64? 64 : right);
+         for (result= 1, i= 0; i < right && result <= 9007199254740992 && (left > 1 || !i); i++) result*= left;
+         if (result > 9007199254740992 || i < right && left > 1) result= Math.pow(left, right);
+         else if (i < right) result= left? 1 : 0;
       }
-      else r= Math.pow(a, b);
-      r= fin(r, a);
+      else result= Math.pow(left, right);
+      result= fin(result, left);
       break;
    case X_LOG:
-      a= av(e, 1, "n");
-      if (a <= 0 || a == 1) fault("LOG domain error");
-      b= n > 2? av(e, 2, "n") : operand(e, 9, "n");
-      if (b <= 0) fault("LOG domain error");
-      r= Math.log(b) / Math.log(a);
-      x= Math.round(r);
-      if (Math.pow(a, x) == b) r= x;
-      r= fin(r);
+      left= av(expr, 1, "n");
+      if (left <= 0 || left == 1) fault(E_MATH);
+      right= length > 2? av(expr, 2, "n") : operand(expr, 9, "n");
+      if (right <= 0) fault(E_MATH);
+      result= Math.log(right) / Math.log(left);
+      temp= Math.round(result);
+      if (Math.pow(left, temp) == right) result= temp;
+      result= fin(result);
       break;
    default:
-      r= round(e);
+      result= round(expr);
    }
-   return r;
+   return result;
 }
 /* ---------------------------------------------------------------------------
  * Decimal arithmetic on digit strings, for ROUND and CASTSTR.
@@ -2050,132 +2090,132 @@ var numberSyntax= /^([+-]?)(0|[1-9]\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
  * zero), x = decimal position of the last digit, and p = the position of the
  * last significant digit (trailing zeros of a plain integer do not count).
  */
-function dec(s) {
-   var m= numberSyntax.exec(s), d, x, p, z;
-   if (!m) return;
-   use(s.length);
-   d= m[2] + (m[3] || "");
-   x= (m[4]? +m[4] : 0) - (m[3] || "").length;
-   p= x;
-   if (m[3] === undefined && !m[4]) {
-      z= /0*$/.exec(d)[0].length;
-      p= z == d.length? 0 : z;
+function dec(text) {
+   var parts= numberSyntax.exec(text), digits, exponent, precision, zeroCount;
+   if (!parts) return;
+   use(sizeOf(text));
+   digits= parts[2] + (parts[3] || "");
+   exponent= (parts[4]? +parts[4] : 0) - (parts[3] || "").length;
+   precision= exponent;
+   if (parts[3] === undefined && !parts[4]) {
+      zeroCount= /0*$/.exec(digits)[0].length;
+      precision= zeroCount == sizeOf(digits)? 0 : zeroCount;
    }
-   d= d.replace(/^0+/, "");
-   if (!isFinite(x)) fail(RUNTIME, "Exponent out of range");
-   return {n: m[1] == "-", d: d, x: x, p: p};
+   digits= digits.replace(/^0+/, "");
+   if (!isFinite(exponent)) fail(RUNTIME, E_MATH);
+   return {n: parts[1] == "-", d: digits, x: exponent, p: precision};
 }
 
 /* A string of n zeros, charged before it is built. */
-function zeros(n) {
-   var r= "", z= "0";
-   use(n / 64 + 1, n * 2);
-   for (; n > 0; n= Math.floor(n / 2), z+= z) if (n % 2) r+= z;
-   return r;
+function zeros(count) {
+   var result= "", chunk= "0";
+   use(count / 64 + 1, count * 2);
+   for (; count > 0; count= Math.floor(count / 2), chunk+= chunk) if (count % 2) result+= chunk;
+   return result;
 }
 
 /* Digits of an integer-valued number without exponent notation. */
-function numStr(v) {
-   var s= String(v), q;
-   if (!/e/.test(s) || !isInt(v)) return s;
-   q= dec(s);
-   return (q.n? "-" : "") + q.d + zeros(q.x);
+function numStr(value) {
+   var text= String(value), parsed;
+   if (!/e/.test(text) || !isInt(value)) return text;
+   parsed= dec(text);
+   return (parsed.n? "-" : "") + parsed.d + zeros(parsed.x);
 }
 
 var roundModes= ["DOWN", "HALF_UP", "HALF_EVEN", "CEILING", "FLOOR", "UP"], roundAs= ["NUM", "INT", "STR", "SIG"];
 var roundSpec= {mode: "j", at: "i", shift: "i", as: "j"};
 
-function round(e) {
-   var src= e[1], c, v, q, mode= 1, at= 0, as, i, k, d, x, p, first, rest, kept, inc, r, lit, t;
+function round(expr) {
+   var src= expr[1], options, value, parsed, mode= 1, at= 0, as, i, count, digits, exponent, position, first, rest, kept, roundUp, result, literal, isString;
    function pick(name, list, dflt) {
-      var o= get(c, name), j;
-      if (o === undefined) return dflt;
-      for (j= list.length; j-- && o !== j && o !== list[j];);
-      if (j < 0) fault("Invalid " + name, typeOf(src) == T_OBJ && !isDir(get(src, name)));
+      var option= get(options, name), j;
+      if (option === undefined) return dflt;
+      for (j= sizeOf(list); j-- && option !== j && option !== list[j];);
+      if (j < 0) fault(E_VALUE, typeOf(src) == T_OBJ && !isDir(get(src, name)));
       return j;
    }
-   if (e.length > 1 && !isDir(src) && typeOf(src) != T_OBJ) chk(src, "i");
+   if (sizeOf(expr) > 1 && !isDir(src) && typeOf(src) != T_OBJ) chk(src, "i");
    if (typeOf(src) == T_OBJ) {
       // literal option values are checked before anything is evaluated
-      c= src;
+      options= src;
       if (!isDir(get(src, "mode"))) pick("mode", roundModes, 1);
       if (!isDir(get(src, "as"))) pick("as", roundAs, 0);
    }
-   c= e.length > 1? opts(src, roundSpec) : {};
-   if (isInt(c)) c= {shift: c};
-   else if (typeOf(c) != T_OBJ) fault("Invalid ROUND options");
+   options= sizeOf(expr) > 1? opts(src, roundSpec) : {};
+   if (isInt(options)) options= {shift: options};
+   else if (typeOf(options) != T_OBJ) fault(E_OPTION);
    mode= pick("mode", roundModes, 1);
    as= pick("as", roundAs, -1);
-   at= get(c, "at") || 0;
-   v= operand(e, 2, "g");
-   lit= lastLit;
-   t= typeof v == "string";
-   if (as < 0) as= t? 2 : 0;
-   q= dec(t? v : String(v));
-   if (!q) fault("Not a number", lit);
-   d= q.d;
-   x= q.x + (get(c, "shift") || 0);
-   p= -at;
-   use(d.length);
-   if (x < p) {
-      // drop the digits below position p and decide whether to round up
-      k= p - x;
-      i= d.length - k;
-      kept= i > 0? d.substring(0, i) : "";
-      first= i >= 0? +d.charAt(i) : 0;
-      rest= i >= 0? /[1-9]/.test(d.substring(i + 1)) : d != "";
-      inc= mode == 0? 0 : mode == 5? first || rest : mode == 3? !q.n && (first || rest) : mode == 4? q.n && (first || rest)
-         : first > 5 || (first == 5 && (mode == 1 || rest || (kept && +kept.charAt(kept.length - 1) % 2)));
-      if (inc) {
-         for (i= kept.length; i-- && kept.charAt(i) == "9";);
-         kept= i < 0? "1" + zeros(kept.length) : kept.substring(0, i) + (+kept.charAt(i) + 1) + zeros(kept.length - 1 - i);
+   at= get(options, "at") || 0;
+   value= operand(expr, 2, "g");
+   literal= lastLit;
+   isString= isStr(value);
+   if (as < 0) as= isString? 2 : 0;
+   parsed= dec(isString? value : String(value));
+   if (!parsed) fault(E_TYPE, literal);
+   digits= parsed.d;
+   exponent= parsed.x + (get(options, "shift") || 0);
+   position= -at;
+   use(sizeOf(digits));
+   if (exponent < position) {
+      // drop the digits below the rounding position and decide whether to round up
+      count= position - exponent;
+      i= sizeOf(digits) - count;
+      kept= i > 0? digits.substring(0, i) : "";
+      first= i >= 0? +digits.charAt(i) : 0;
+      rest= i >= 0? /[1-9]/.test(digits.substring(i + 1)) : digits != "";
+      roundUp= mode == 0? 0 : mode == 5? first || rest : mode == 3? !parsed.n && (first || rest) : mode == 4? parsed.n && (first || rest)
+         : first > 5 || (first == 5 && (mode == 1 || rest || (kept && +kept.charAt(sizeOf(kept) - 1) % 2)));
+      if (roundUp) {
+         for (i= sizeOf(kept); i-- && kept.charAt(i) == "9";);
+         kept= i < 0? "1" + zeros(sizeOf(kept)) : kept.substring(0, i) + (+kept.charAt(i) + 1) + zeros(sizeOf(kept) - 1 - i);
       }
-      d= kept;
-      x= p;
+      digits= kept;
+      exponent= position;
    }
    // the precision of the result: the coarser of the input's and the rounding position
-   k= q.p + (get(c, "shift") || 0);
-   if (k < p) k= p;
-   r= q.n? "-" : "";
+   count= parsed.p + (get(options, "shift") || 0);
+   if (count < position) count= position;
+   result= parsed.n? "-" : "";
    if (as < 2) {
       // drop trailing zeros so the exponent stays small
-      i= /0*$/.exec(d)[0].length;
-      v= +(r + (d.substring(0, d.length - i) || "0") + "e" + (x + i));
-      if (!isFinite(v) || (!v && d)) fail(RUNTIME, "Numeric result out of range");
-      if (as && (!isInt(v) || Math.abs(v) > 9007199254740992 || (x + i < 0 && d))) fail(RUNTIME, "Result is not an exact integer");
-      return v;
+      i= /0*$/.exec(digits)[0].length;
+      value= +(result + (digits.substring(0, sizeOf(digits) - i) || "0") + "e" + (exponent + i));
+      if (!isFinite(value) || (!value && digits)) fail(RUNTIME, E_MATH);
+      if (as && (!isInt(value) || Math.abs(value) > 9007199254740992 || (exponent + i < 0 && digits))) fail(RUNTIME, E_MATH);
+      return value;
    }
    if (as == 2) {
-      if (!d) {
-         d= "0";
-         x= 0;
-         if (!t) r= "";
+      if (!digits) {
+         digits= "0";
+         exponent= 0;
+         if (!isString) result= "";
       }
       if (at > 0) {
          // exactly "at" digits after the point
-         d+= zeros(x + at);
-         if (d.length <= at) d= zeros(at + 1 - d.length) + d;
-         return r + d.substring(0, d.length - at) + "." + d.substring(d.length - at);
+         digits+= zeros(exponent + at);
+         if (sizeOf(digits) <= at) digits= zeros(at + 1 - sizeOf(digits)) + digits;
+         return result + digits.substring(0, sizeOf(digits) - at) + "." + digits.substring(sizeOf(digits) - at);
       }
-      return r + d + zeros(x);
+      return result + digits + zeros(exponent);
    }
-   // SIG: keep digits down to position k
-   if (x > k) {
-      d= d? d + zeros(x - k) : d;
-      x= k;
+   // SIG: keep digits down to the precision position (count)
+   if (exponent > count) {
+      digits= digits? digits + zeros(exponent - count) : digits;
+      exponent= count;
    }
-   else if (x < k) {
-      // rounding was coarser than needed only when nothing was dropped; trim to k
-      d= d.substring(0, d.length - (k - x));
-      x= k;
+   else if (exponent < count) {
+      // rounding was coarser than needed only when nothing was dropped; trim to that position
+      digits= digits.substring(0, sizeOf(digits) - (count - exponent));
+      exponent= count;
    }
-   if (!d) d= "0";
-   if (x < 0) {
-      if (d.length <= -x) d= zeros(1 - x - d.length) + d;
-      return r + d.substring(0, d.length + x) + "." + d.substring(d.length + x);
+   if (!digits) digits= "0";
+   if (exponent < 0) {
+      if (sizeOf(digits) <= -exponent) digits= zeros(1 - exponent - sizeOf(digits)) + digits;
+      return result + digits.substring(0, sizeOf(digits) + exponent) + "." + digits.substring(sizeOf(digits) + exponent);
    }
-   if (!x && (d == "0" || d.charAt(d.length - 1) != "0")) return r + d;
-   return r + d.charAt(0) + (d.length > 1? "." + d.substring(1) : "") + "e" + (x + d.length - 1);
+   if (!exponent && (digits == "0" || digits.charAt(sizeOf(digits) - 1) != "0")) return result + digits;
+   return result + digits.charAt(0) + (sizeOf(digits) > 1? "." + digits.substring(1) : "") + "e" + (exponent + sizeOf(digits) - 1);
 }
 /* ---------------------------------------------------------------------------
  * Dates
@@ -2186,139 +2226,139 @@ function round(e) {
 var dateFields= ["year", "month", "day", "hour", "minute", "second", "tz_offset"];
 var datePattern= /^(\d{4,})(-?)(\d\d)(-?)(\d\d)(?:[T ](\d\d)(:?)(\d\d)(:?)(\d\d)(?:[.,](\d+))?(?:(Z)|([+\-\u2212])(\d\d)(?::?(\d\d))?)?)?$/;
 
-function DateV(p, n) {
+function DateV(parts, count) {
    special= 1;
    use(1, 96, 2);
-   this.p= p;
-   this.n= n;
+   this.p= parts;
+   this.n= count;
 }
 
-function monthDays(y, m) {
-   return m == 2? (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)? 29 : 28) : m == 4 || m == 6 || m == 9 || m == 11? 30 : 31;
+function monthDays(year, month) {
+   return month == 2? (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)? 29 : 28) : month == 4 || month == 6 || month == 9 || month == 11? 30 : 31;
 }
 
 /* Days since the civil epoch, valid for any Gregorian year. */
-function dayNumber(y, m, d) {
+function dayNumber(year, month, day) {
    var era, yoe;
-   if (m < 3) y--;
-   era= Math.floor(y / 400);
-   yoe= y - era * 400;
+   if (month < 3) year--;
+   era= Math.floor(year / 400);
+   yoe= year - era * 400;
    return era * 146097 + yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100)
-      + Math.floor((153 * (m + (m > 2? -3 : 9)) + 2) / 5) + d - 1;
+      + Math.floor((153 * (month + (month > 2? -3 : 9)) + 2) / 5) + day - 1;
 }
 
-/* Validate fields and build the value; lit decides the error code. */
-function makeDate(p, n, lit) {
+/* Validate fields and build the value; literal decides the error code. */
+function makeDate(parts, count, literal) {
    var i;
-   for (i= 0; i < n; i++) if (typeof p[i] != "number" || !isFinite(p[i]) || (i != 5 && !isInt(p[i]))) fault("Invalid date field", lit);
-   if (p[0] < 1583 || p[1] < 1 || p[1] > 12 || p[2] < 1 || p[2] > monthDays(p[0], p[1])
-         || (n > 3 && (p[3] < 0 || p[3] > 23 || p[4] < 0 || p[4] > 59 || p[5] < 0 || p[5] >= 61))
-         || (n > 6 && Math.abs(p[6]) >= 1440))
-      fault("Date is out of range", lit);
-   return new DateV(p, n);
+   for (i= 0; i < count; i++) if (!isNum(parts[i]) || !isFinite(parts[i]) || (i != 5 && !isInt(parts[i]))) fault(E_DATE, literal);
+   if (parts[0] < 1583 || parts[1] < 1 || parts[1] > 12 || parts[2] < 1 || parts[2] > monthDays(parts[0], parts[1])
+         || (count > 3 && (parts[3] < 0 || parts[3] > 23 || parts[4] < 0 || parts[4] > 59 || parts[5] < 0 || parts[5] >= 61))
+         || (count > 6 && Math.abs(parts[6]) >= 1440))
+      fault(E_DATE, literal);
+   return new DateV(parts, count);
 }
 
-function castDate(v) {
-   var t= typeOf(v), lit= lastLit, m, p, n= 3, i, ks;
-   if (v instanceof DateV) return v;
-   if (t == T_DATE) {
+function castDate(value) {
+   var type= typeOf(value), literal= lastLit, found, parts, count= 3, i, keyList;
+   if (value instanceof DateV) return value;
+   if (type == T_DATE) {
       // a host Date is a timestamp in UTC
-      m= Date.prototype.getTime.call(v);
-      if (!isFinite(m)) fail(RUNTIME, "Invalid Date");
-      v= new Date(m);
-      return new DateV([v.getUTCFullYear(), v.getUTCMonth() + 1, v.getUTCDate(), v.getUTCHours(), v.getUTCMinutes(),
-         v.getUTCSeconds() + v.getUTCMilliseconds() / 1000, 0], 7);
+      found= Date.prototype.getTime.call(value);
+      if (!isFinite(found)) fail(RUNTIME, E_DATE);
+      value= new Date(found);
+      return new DateV([value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate(), value.getUTCHours(), value.getUTCMinutes(),
+         value.getUTCSeconds() + value.getUTCMilliseconds() / 1000, 0], 7);
    }
-   if (t == T_STR) {
-      use(v.length);
-      m= datePattern.exec(v);
+   if (type == T_STR) {
+      use(sizeOf(value));
+      found= datePattern.exec(value);
       // separators may be dropped only with a four-digit year, and consistently
-      if (!m || (m[1].length > 4 && !m[2]) || m[2] != m[4] || (m[6] && m[7] != m[9])) fault("Unrecognised date", lit);
-      p= [+m[1], +m[3], +m[5]];
-      if (m[6]) {
-         n= 6;
-         p.push(+m[6], +m[8], +(m[10] + "." + (m[11] || "0")));
-         if (m[12] || m[13]) {
-            n= 7;
-            i= m[13]? (+m[14] * 60 + +(m[15] || 0)) * (m[13] == "+"? 1 : -1) : 0;
-            if (m[13] && (+m[15] > 59 || (m[13] != "+" && !i))) fault("Invalid time zone", lit);
-            p.push(i);
+      if (!found || (sizeOf(found[1]) > 4 && !found[2]) || found[2] != found[4] || (found[6] && found[7] != found[9])) fault(E_DATE, literal);
+      parts= [+found[1], +found[3], +found[5]];
+      if (found[6]) {
+         count= 6;
+         parts.push(+found[6], +found[8], +(found[10] + "." + (found[11] || "0")));
+         if (found[12] || found[13]) {
+            count= 7;
+            i= found[13]? (+found[14] * 60 + +(found[15] || 0)) * (found[13] == "+"? 1 : -1) : 0;
+            if (found[13] && (+found[15] > 59 || (found[13] != "+" && !i))) fault(E_DATE, literal);
+            parts.push(i);
          }
       }
-      return makeDate(p, n, lit);
+      return makeDate(parts, count, literal);
    }
-   if (t == T_OBJ) {
-      ks= keys(v);
-      p= [undefined, 1, 1, 0, 0, 0, 0];
-      for (m= 0; m < ks.length; m++) {
-         for (i= 7; i-- && dateFields[i] != ks[m];);
-         if (i < 0) fault("Unknown date field", lit);
-         p[i]= get(v, ks[m]);
-         if (i > 5) n= 7;
-         else if (i > 2 && n < 6) n= 6;
+   if (type == T_OBJ) {
+      keyList= keys(value);
+      parts= [undefined, 1, 1, 0, 0, 0, 0];
+      for (found= 0; found < sizeOf(keyList); found++) {
+         for (i= 7; i-- && dateFields[i] != keyList[found];);
+         if (i < 0) fault(E_OPTION, literal);
+         parts[i]= get(value, keyList[found]);
+         if (i > 5) count= 7;
+         else if (i > 2 && count < 6) count= 6;
       }
-      return makeDate(p, n, lit);
+      return makeDate(parts, count, literal);
    }
-   fault("Value cannot be cast to a date", lit);
+   fault(E_DATE, literal);
 }
 
-function isDate(v) {
-   return v !== undefined && !!attempt(function() {
+function isDate(value) {
+   return value !== undefined && !!attempt(function() {
       lastLit= 0;
-      return castDate(v);
+      return castDate(value);
    });
 }
 
-function pad(v, n) {
-   v= String(v);
-   return v.length < n? zeros(n - v.length) + v : v;
+function pad(value, width) {
+   value= String(value);
+   return sizeOf(value) < width? zeros(width - sizeOf(value)) + value : value;
 }
 
-function dateStr(v) {
-   var p, r, s, z;
-   if (!(v instanceof DateV)) v= castDate(v);
-   p= v.p;
-   r= pad(p[0], 4) + "-" + pad(p[1], 2) + "-" + pad(p[2], 2);
-   if (v.n > 3) {
-      s= String(p[5]);
-      if (/e/.test(s)) s= p[5].toFixed(20).replace(/0+$/, "");
-      r+= (v.n > 6? "T" : " ") + pad(p[3], 2) + ":" + pad(p[4], 2) + ":" + (p[5] < 10? "0" : "") + s;
+function dateStr(value) {
+   var parts, result, seconds, zone;
+   if (!(value instanceof DateV)) value= castDate(value);
+   parts= value.p;
+   result= pad(parts[0], 4) + "-" + pad(parts[1], 2) + "-" + pad(parts[2], 2);
+   if (value.n > 3) {
+      seconds= String(parts[5]);
+      if (/e/.test(seconds)) seconds= parts[5].toFixed(20).replace(/0+$/, "");
+      result+= (value.n > 6? "T" : " ") + pad(parts[3], 2) + ":" + pad(parts[4], 2) + ":" + (parts[5] < 10? "0" : "") + seconds;
    }
-   if (v.n > 6) {
-      z= Math.abs(p[6]);
-      r+= z? (p[6] < 0? "-" : "+") + pad(Math.floor(z / 60), 2) + ":" + pad(z % 60, 2) : "Z";
+   if (value.n > 6) {
+      zone= Math.abs(parts[6]);
+      result+= zone? (parts[6] < 0? "-" : "+") + pad(Math.floor(zone / 60), 2) + ":" + pad(zone % 60, 2) : "Z";
    }
-   return r;
+   return result;
 }
 
-function exportDate(v) {
-   return v instanceof DateV? dateStr(v) : new Date(Date.prototype.getTime.call(v));
+function exportDate(value) {
+   return value instanceof DateV? dateStr(value) : new Date(Date.prototype.getTime.call(value));
 }
 
-function dateField(v, k) {
+function dateField(value, key) {
    var i;
-   if (!(v instanceof DateV)) v= castDate(v);
-   for (i= v.n; i-- && dateFields[i] != k;);
-   return i < 0? undefined : v.p[i];
+   if (!(value instanceof DateV)) value= castDate(value);
+   for (i= value.n; i-- && dateFields[i] != key;);
+   return i < 0? undefined : value.p[i];
 }
 
 /* Compare two dates.  With eq set, values of different kinds are simply
  * unequal; otherwise comparing them is an error.
  */
-function dateCmp(a, b, eq) {
-   var i, x, y, p, q;
-   if (!(a instanceof DateV)) a= castDate(a);
-   if (!(b instanceof DateV)) b= castDate(b);
-   if (a.n != b.n) return eq? 1 : fail(RUNTIME, "Dates of different kinds cannot be compared");
-   p= a.p;
-   q= b.p;
-   if (a.n > 6) {
+function dateCmp(left, right, eq) {
+   var i, minutesA, minutesB, partsA, partsB;
+   if (!(left instanceof DateV)) left= castDate(left);
+   if (!(right instanceof DateV)) right= castDate(right);
+   if (left.n != right.n) return eq? 1 : fail(RUNTIME, E_DATE);
+   partsA= left.p;
+   partsB= right.p;
+   if (left.n > 6) {
       // compare instants: whole minutes first, then seconds
-      x= (dayNumber(p[0], p[1], p[2]) * 24 + p[3]) * 60 + p[4] - p[6];
-      y= (dayNumber(q[0], q[1], q[2]) * 24 + q[3]) * 60 + q[4] - q[6];
-      return x != y? x - y : p[5] - q[5];
+      minutesA= (dayNumber(partsA[0], partsA[1], partsA[2]) * 24 + partsA[3]) * 60 + partsA[4] - partsA[6];
+      minutesB= (dayNumber(partsB[0], partsB[1], partsB[2]) * 24 + partsB[3]) * 60 + partsB[4] - partsB[6];
+      return minutesA != minutesB? minutesA - minutesB : partsA[5] - partsB[5];
    }
-   for (i= 0; i < a.n; i++) if (p[i] != q[i]) return p[i] - q[i];
+   for (i= 0; i < left.n; i++) if (partsA[i] != partsB[i]) return partsA[i] - partsB[i];
    return 0;
 }
 /* ---------------------------------------------------------------------------
@@ -2332,109 +2372,109 @@ function dateCmp(a, b, eq) {
  */
 var origins= 0;
 
-function getM(a, i) {
-   var M= a[META];
-   return M && M.o? {o: M.o, s: M.s? M.s[i] : undefined, l: M.l? M.l[i] : undefined, r: M.r? M.r[i] : undefined} : 0;
+function getM(array, index) {
+   var meta= array[META];
+   return meta && meta.o? {o: meta.o, s: meta.s? meta.s[index] : undefined, l: meta.l? meta.l[index] : undefined, r: meta.r? meta.r[index] : undefined} : 0;
 }
 
-function metas(a) {
-   var r= [], i;
-   for (i= 0; i < a.length; i++) r[i]= getM(a, i);
-   return r;
+function metas(array) {
+   var result= [], i;
+   for (i= 0; i < sizeOf(array); i++) result[i]= getM(array, i);
+   return result;
 }
 
 /* Give array a the element metas in list.  Entries that are missing, or from
  * another origin than the array's, receive "adjacent element metadata".  The
  * origin is the one given, else that of the first entry that has one.
  */
-function setMetas(a, list, origin) {
-   var n= a.length, M= a[META], first= 0, i, m, S, L, R, x;
-   for (i= 0; i < n && !first; i++) {
-      m= list[i];
-      if (m && (!origin || m.o == origin)) first= m;
+function setMetas(array, list, origin) {
+   var length= sizeOf(array), record= array[META], first= 0, i, item, seps, ltrims, rtrims, temp;
+   for (i= 0; i < length && !first; i++) {
+      item= list[i];
+      if (item && (!origin || item.o == origin)) first= item;
    }
-   if (!first || !n) {
-      if (M) {
-         delete M.o; delete M.s; delete M.l; delete M.r;
-         if (!hasKeys(M)) delete a[META];
+   if (!first || !length) {
+      if (record) {
+         delete record.o; delete record.s; delete record.l; delete record.r;
+         if (!hasKeys(record)) delete array[META];
       }
       return;
    }
-   use(n, n * 24 + 64, 4);
-   M= meta(a);
-   M.o= origin= first.o;
-   S= first.s !== undefined && [];
-   L= first.l !== undefined && [];
-   R= first.r !== undefined && [];
-   for (i= 0; i < n; i++) {
-      m= list[i];
-      if (!m || m.o != origin) m= 0;
-      if (S) S[i]= m? m.s : i? S[i - 1] : undefined;
-      if (L) L[i]= m? m.l : i? L[i - 1] : "";
-      if (R) R[i]= m? m.r : "";
+   use(length, length * 24 + 64, 4);
+   record= meta(array);
+   record.o= origin= first.o;
+   seps= first.s !== undefined && [];
+   ltrims= first.l !== undefined && [];
+   rtrims= first.r !== undefined && [];
+   for (i= 0; i < length; i++) {
+      item= list[i];
+      if (!item || item.o != origin) item= 0;
+      if (seps) seps[i]= item? item.s : i? seps[i - 1] : undefined;
+      if (ltrims) ltrims[i]= item? item.l : i? ltrims[i - 1] : "";
+      if (rtrims) rtrims[i]= item? item.r : "";
    }
-   if (S) {
+   if (seps) {
       // leading insertions take the separator of the first original after them
-      for (i= 0; i < n && S[i] === undefined; i++);
-      x= i < n? S[i] : null;
-      while (i--) S[i]= x;
-      M.s= S;
+      for (i= 0; i < length && seps[i] === undefined; i++);
+      temp= i < length? seps[i] : null;
+      while (i--) seps[i]= temp;
+      record.s= seps;
    }
-   else delete M.s;
-   if (L) M.l= L; else delete M.l;
-   if (R) M.r= R; else delete M.r;
+   else delete record.s;
+   if (ltrims) record.l= ltrims; else delete record.l;
+   if (rtrims) record.r= rtrims; else delete record.r;
 }
 
 /* Copy of a metadata record for a copied array: SPLIT fields only. */
-function cloneMeta(M) {
-   var r= {};
-   if (!M.o) return undefined;
+function cloneMeta(meta) {
+   var result= {};
+   if (!meta.o) return undefined;
    use(1, 64, 4);
-   r.o= M.o;
-   if (M.s) r.s= M.s.slice(0);
-   if (M.l) r.l= M.l.slice(0);
-   if (M.r) r.r= M.r.slice(0);
-   return r;
+   result.o= meta.o;
+   if (meta.s) result.s= meta.s.slice(0);
+   if (meta.l) result.l= meta.l.slice(0);
+   if (meta.r) result.r= meta.r.slice(0);
+   return result;
 }
 
-/* Element m (or none) was just appended to a. */
-function appendMeta(a, m) {
+/* Element meta item (or none) belongs to the element just appended to array. */
+function appendMeta(array, item) {
    var list;
-   if (!m && !(a[META] && a[META].o)) return;
-   list= metas(a);
-   list[a.length - 1]= m;
-   setMetas(a, list, a[META] && a[META].o);
+   if (!item && !(array[META] && array[META].o)) return;
+   list= metas(array);
+   list[sizeOf(array) - 1]= item;
+   setMetas(array, list, array[META] && array[META].o);
 }
 
-function sliceMeta(v, r, o, m) {
-   setMetas(r, metas(v).slice(o, m));
+function sliceMeta(source, target, from, to) {
+   setMetas(target, metas(source).slice(from, to));
 }
 
-function mapMeta(v, r) {
-   var m= cloneMeta(v[META]);
-   if (m) r[META]= m;
+function mapMeta(source, target) {
+   var copied= cloneMeta(source[META]);
+   if (copied) target[META]= copied;
 }
 
-function pickMeta(v, r, idx) {
+function pickMeta(source, target, idx) {
    var list= [], i;
-   for (i= 0; i < idx.length; i++) list.push(getM(v, idx[i]));
-   setMetas(r, list);
+   for (i= 0; i < sizeOf(idx); i++) list.push(getM(source, idx[i]));
+   setMetas(target, list);
 }
 
-function concatArrays(x) {
-   var r= [], list= [], i, j, v, any= 0;
-   for (i= 0; i < x.length; i++) {
-      v= x[i];
-      use(v.length, v.length * 8);
-      for (j= 0; j < v.length; j++) {
-         r.push(elem(v, j));
-         list.push(getM(v, j));
+function concatArrays(arrays) {
+   var result= [], list= [], i, j, array, anyMeta= 0;
+   for (i= 0; i < sizeOf(arrays); i++) {
+      array= arrays[i];
+      use(sizeOf(array), sizeOf(array) * 8);
+      for (j= 0; j < sizeOf(array); j++) {
+         result.push(elem(array, j));
+         list.push(getM(array, j));
       }
-      if (v[META] && v[META].o) any= 1;
+      if (array[META] && array[META].o) anyMeta= 1;
    }
    use(1, 32, 1);
-   if (any) setMetas(r, list);
-   return r;
+   if (anyMeta) setMetas(result, list);
+   return result;
 }
 
 /* ---------------------------------------------------------------------------
@@ -2442,197 +2482,197 @@ function concatArrays(x) {
  */
 var splitOpts= {sep: "?", element: "h", "default": "s", keep: "s", ltrim: "?", rtrim: "?", trim: "?", discard: "b"};
 
-/* Validate a split specification value; lit selects the error code. */
-function splitCheck(c, lit) {
-   var k, v;
-   if (get(c, "keep") !== undefined && !/^[<>@]$/.test(c.keep)) fault("Invalid keep", lit && !isDir(c.keep));
-   if (owns(c, "trim") && (owns(c, "ltrim") || owns(c, "rtrim"))) fault("trim excludes ltrim and rtrim", lit);
+/* Validate a split specification value; literal selects the error code. */
+function splitCheck(config, literal) {
+   var key, value;
+   if (get(config, "keep") !== undefined && !/^[<>@]$/.test(config.keep)) fault(E_OPTION, literal && !isDir(config.keep));
+   if (owns(config, "trim") && (owns(config, "ltrim") || owns(config, "rtrim"))) fault(E_OPTION, literal);
 }
 
 /* Evaluate a split specification into {sep, element, def, keep, lt, rt, discard}. */
 function splitSpec(src) {
-   var lit= typeOf(src) == T_OBJ, c, t, k, v;
-   if (lit) splitCheck(src, 1);
-   c= opts(src, splitOpts);
-   t= typeOf(c);
-   if (t & (T_STR | T_MAC)) c= {sep: c};
-   else if (t != T_OBJ) fault("Invalid split specification");
-   else splitCheck(c, 0);
-   for (k in splitOpts) {
-      v= get(c, k);
-      if (v instanceof Macro && v.k != X_REG) fail(RUNTIME, "Split patterns must be REG macros");
+   var literal= typeOf(src) == T_OBJ, config, type, key, value;
+   if (literal) splitCheck(src, 1);
+   config= opts(src, splitOpts);
+   type= typeOf(config);
+   if (type & (T_STR | T_MAC)) config= {sep: config};
+   else if (type != T_OBJ) fault(E_OPTION);
+   else splitCheck(config, 0);
+   for (key in splitOpts) {
+      value= get(config, key);
+      if (value instanceof Macro && value.k != X_REG) fail(RUNTIME, E_CONTEXT);
    }
-   if (get(c, "sep") === undefined) fault("A split specification requires sep", lit);
-   v= get(c, "trim");
-   return {sep: c.sep, element: get(c, "element"), def: get(c, "default"), keep: get(c, "keep"),
-      lt: v !== undefined? v : get(c, "ltrim"), rt: v !== undefined? v : get(c, "rtrim"),
-      discard: get(c, "discard"), lit: lit};
+   if (get(config, "sep") === undefined) fault(E_OPTION, literal);
+   value= get(config, "trim");
+   return {sep: config.sep, element: get(config, "element"), def: get(config, "default"), keep: get(config, "keep"),
+      lt: value !== undefined? value : get(config, "ltrim"), rt: value !== undefined? value : get(config, "rtrim"),
+      discard: get(config, "discard"), lit: literal};
 }
 
-function codes(s) {
-   var a= chars(s), i;
-   for (i= 0; i < a.length; i++) a[i]= codeOf(a[i]);
-   return a;
+function codes(str) {
+   var list= chars(str), i;
+   for (i= 0; i < sizeOf(list); i++) list[i]= codeOf(list[i]);
+   return list;
 }
 
-/* Prepare regex macro m over the code array a.  The context is installed as
+/* Prepare a regex macro over the code array subject.  The context is installed as
  * AM by the caller before using it.
  */
-function rxOpen(m, a) {
-   var sA= AM, ctx;
+function rxOpen(macroObj, subject) {
+   var savedMatcher= matcher, ctx;
    use(4, 256, 4);
-   AM= ctx= {a: a, n: a.length, c: nPath, m: {}, o: {}, i: 0, p: "", q: 0, K: [[], [], [], []]};
-   ctx.R= {t: N_SEQ, k: [prep(m.b, 1)], key: 1, lg: true};
-   AM= sA;
+   matcher= ctx= {a: subject, n: sizeOf(subject), c: nodePath, m: {}, o: {}, i: 0, p: "", q: 0, K: [[], [], [], []]};
+   ctx.R= {t: N_SEQ, k: [prep(macroObj.b, 1)], key: 1, lg: true};
+   matcher= savedMatcher;
    return ctx;
 }
 
-/* End of the preferred (longest) match of ctx anchored at s and ending at
+/* End of the preferred (longest) match of ctx anchored at start and ending at
  * lo or later, or -1.
  */
-function rxEnd(ctx, s, lo) {
-   var sA= AM, R= ctx.R, e, r= -1;
-   AM= ctx;
-   e= inter(go(R, [s, s]), [lo, ctx.n]);
-   if (e.length) {
-      r= e[e.length - 1];
-      if (ctx.K[0].length + ctx.K[1].length) {
-         ctx.S= [s, s];
-         resolve(R, e, 0, [{X: R, m: 1}]);
-         r= R.L !== undefined? s + R.L : R.rec[1][0];
+function rxEnd(ctx, start, lo) {
+   var savedMatcher= matcher, root= ctx.R, ends, result= -1;
+   matcher= ctx;
+   ends= inter(go(root, [start, start]), [lo, ctx.n]);
+   if (sizeOf(ends)) {
+      result= ends[sizeOf(ends) - 1];
+      if (sizeOf(ctx.K[0]) + sizeOf(ctx.K[1])) {
+         ctx.S= [start, start];
+         resolve(root, ends, 0, [{X: root, m: 1}]);
+         result= root.L !== undefined? start + root.L : root.rec[1][0];
       }
    }
-   AM= sA;
-   return r;
+   matcher= savedMatcher;
+   return result;
 }
 
-function litAt(a, p, c) {
+function litAt(subject, pos, codeList) {
    var i;
-   if (p < 0 || p + c.length > a.length) return false;
-   for (i= 0; i < c.length; i++) if (a[p + i] !== c[i]) return false;
+   if (pos < 0 || pos + sizeOf(codeList) > sizeOf(subject)) return false;
+   for (i= 0; i < sizeOf(codeList); i++) if (subject[pos + i] !== codeList[i]) return false;
    return true;
 }
 
-function doSplit(c, str) {
-   var ch= chars(str), n= ch.length, a= [], i, out= [], S= [], Lt= [], Rt= [], pos= 0, s, e, j, V, found,
-      sA= AM, sR= mRx, keep= c.keep, sepC, ctxS, ctxE, pre= "", M,
-      storeS= !keep && typeof c.sep != "string", storeT= (c.lt !== undefined || c.rt !== undefined) && !c.discard;
-   function emit(b, e2, s0, e0) {
-      var cod= a.slice(b, e2), len= e2 - b, l= 0, r= 0, x, ctx, rest, sep= s0 < 0? null : ch.slice(s0, e0).join(""), el;
-      if (typeof c.lt == "string") {
-         x= codes(c.lt);
-         if (litAt(cod, 0, x)) l= x.length;
+function doSplit(config, str) {
+   var charList= chars(str), length= sizeOf(charList), subject= [], i, out= [], seps= [], ltrims= [], rtrims= [], pos= 0, start, end, j, candidates, found,
+      savedMatcher= matcher, savedRx= rxMode, keep= config.keep, sepCodes, ctxS, ctxE, prefix= "", record,
+      storeS= !keep && !isStr(config.sep), storeT= (config.lt !== undefined || config.rt !== undefined) && !config.discard;
+   function emit(from, to, sepFrom, sepTo) {
+      var codeList= subject.slice(from, to), len= to - from, left= 0, right= 0, temp, ctx, rest, sep= sepFrom < 0? null : charList.slice(sepFrom, sepTo).join(""), element;
+      if (isStr(config.lt)) {
+         temp= codes(config.lt);
+         if (litAt(codeList, 0, temp)) left= sizeOf(temp);
       }
-      else if (c.lt) {
-         x= rxEnd(rxOpen(c.lt, cod), 0, 0);
-         if (x > 0) l= x;
+      else if (config.lt) {
+         temp= rxEnd(rxOpen(config.lt, codeList), 0, 0);
+         if (temp > 0) left= temp;
       }
-      rest= cod.slice(l);
-      if (typeof c.rt == "string") {
-         x= codes(c.rt);
-         if (litAt(rest, rest.length - x.length, x)) r= x.length;
+      rest= codeList.slice(left);
+      if (isStr(config.rt)) {
+         temp= codes(config.rt);
+         if (litAt(rest, sizeOf(rest) - sizeOf(temp), temp)) right= sizeOf(temp);
       }
-      else if (c.rt) {
-         AM= ctx= rxOpen(c.rt, rest);
-         x= go(ctx.R, [0, rest.length], [rest.length, rest.length]);
-         if (x.length) r= rest.length - x[0];
+      else if (config.rt) {
+         matcher= ctx= rxOpen(config.rt, rest);
+         temp= go(ctx.R, [0, sizeOf(rest)], [sizeOf(rest), sizeOf(rest)]);
+         if (sizeOf(temp)) right= sizeOf(rest) - temp[0];
       }
-      el= ch.slice(b + l, e2 - r).join("");
+      element= charList.slice(from + left, to - right).join("");
       use(len + 1, len * 2 + 32);
-      out.push(pre + el + (keep == "<" && sep? sep : ""));
-      pre= keep == ">" && sep? sep : "";
-      S.push(sep);
-      Lt.push(ch.slice(b, b + l).join(""));
-      Rt.push(ch.slice(e2 - r, e2).join(""));
+      out.push(prefix + element + (keep == "<" && sep? sep : ""));
+      prefix= keep == ">" && sep? sep : "";
+      seps.push(sep);
+      ltrims.push(charList.slice(from, from + left).join(""));
+      rtrims.push(charList.slice(to - right, to).join(""));
       if (keep == "@" && sep !== null) {
          out.push(sep);
-         Lt.push("");
-         Rt.push("");
+         ltrims.push("");
+         rtrims.push("");
       }
    }
-   for (i= 0; i < n; i++) a[i]= codeOf(ch[i]);
-   mRx= 1;
-   if (typeof c.sep == "string") sepC= codes(c.sep);
-   else ctxS= rxOpen(c.sep, a);
-   if (c.element) ctxE= rxOpen(c.element, a);
-   while (pos < n) {
+   for (i= 0; i < length; i++) subject[i]= codeOf(charList[i]);
+   rxMode= 1;
+   if (isStr(config.sep)) sepCodes= codes(config.sep);
+   else ctxS= rxOpen(config.sep, subject);
+   if (config.element) ctxE= rxOpen(config.element, subject);
+   while (pos < length) {
       if (ctxE) {
-         AM= ctxE;
-         V= go(ctxE.R, [pos, pos]);
+         matcher= ctxE;
+         candidates= go(ctxE.R, [pos, pos]);
       }
-      else V= [pos, n - 1];
+      else candidates= [pos, length - 1];
       found= -1;
-      for (j= 0; j < V.length && found < 0; j+= 2)
-         for (s= V[j]; s <= V[j + 1] && s < n; s++) {
+      for (j= 0; j < sizeOf(candidates) && found < 0; j+= 2)
+         for (start= candidates[j]; start <= candidates[j + 1] && start < length; start++) {
             use(1);
-            e= sepC? (sepC.length? (litAt(a, s, sepC)? s + sepC.length : -1) : s > pos? s : -1)
-               : rxEnd(ctxS, s, s == pos? s + 1 : s);
-            if (e >= 0) {
-               found= s;
+            end= sepCodes? (sizeOf(sepCodes)? (litAt(subject, start, sepCodes)? start + sizeOf(sepCodes) : -1) : start > pos? start : -1)
+               : rxEnd(ctxS, start, start == pos? start + 1 : start);
+            if (end >= 0) {
+               found= start;
                break;
             }
          }
       if (found < 0) break;
-      emit(pos, found, found, e);
-      pos= e;
+      emit(pos, found, found, end);
+      pos= end;
    }
-   emit(pos, n, -1);
-   AM= sA;
-   mRx= sR;
-   i= S.length;
-   S[i - 1]= i > 1? S[i - 2] : null;
+   emit(pos, length, -1);
+   matcher= savedMatcher;
+   rxMode= savedRx;
+   i= sizeOf(seps);
+   seps[i - 1]= i > 1? seps[i - 2] : null;
    if (storeS || storeT) {
-      M= meta(out);
-      M.o= ++origins;
-      if (storeS) M.s= S;
+      record= meta(out);
+      record.o= ++origins;
+      if (storeS) record.s= seps;
       if (storeT) {
-         M.l= Lt;
-         M.r= Rt;
+         record.l= ltrims;
+         record.r= rtrims;
       }
    }
    return out;
 }
 
-function split(e) {
-   var c= splitSpec(e[1]);
-   return doSplit(c, operand(e, 2, "s"));
+function split(expr) {
+   var config= splitSpec(expr[1]);
+   return doSplit(config, operand(expr, 2, "s"));
 }
 
-function join(c, arr) {
-   var n= arr.length, M= arr[META], parts= [], i, x, cs= typeof c.sep == "string", r;
-   if (!c.keep && !cs && c.def === undefined) fault("A regex separator requires a default", c.lit);
-   if (!(M && M.o)) M= 0;
-   use(n * 2);
-   for (i= 0; i < n; i++) {
-      x= elem(arr, i);
-      if (typeof x != "string") fail(RUNTIME, "JOIN requires string elements");
-      if (M && !c.discard) x= (M.l? M.l[i] : "") + x + (M.r? M.r[i] : "");
-      parts.push(x);
-      if (i < n - 1) parts.push(c.keep? "" : cs? c.sep : M && M.s && M.s[i] != null? M.s[i] : c.def);
+function join(config, arr) {
+   var length= sizeOf(arr), meta= arr[META], parts= [], i, piece, constSep= isStr(config.sep), result;
+   if (!config.keep && !constSep && config.def === undefined) fault(E_OPTION, config.lit);
+   if (!(meta && meta.o)) meta= 0;
+   use(length * 2);
+   for (i= 0; i < length; i++) {
+      piece= elem(arr, i);
+      if (!isStr(piece)) fail(RUNTIME, E_TYPE);
+      if (meta && !config.discard) piece= (meta.l? meta.l[i] : "") + piece + (meta.r? meta.r[i] : "");
+      parts.push(piece);
+      if (i < length - 1) parts.push(config.keep? "" : constSep? config.sep : meta && meta.s && meta.s[i] != null? meta.s[i] : config.def);
    }
-   r= parts.join("");
-   use(1, r.length * 2);
-   return r;
+   result= parts.join("");
+   use(1, sizeOf(result) * 2);
+   return result;
 }
 
-function atsplit(a) {
-   var p= pathOf(a[1], X_NODE), c, v, t, arr, sN= nNs, sP= nPath;
-   if (p.i != X_NODE) fail(INVALID, "ATSPLIT cannot leave the current node");
-   c= splitSpec(a[2]);
-   v= readPath(p);
-   if (typeof v != "string") fail(RUNTIME, "ATSPLIT requires a string");
-   t= target(p);
-   arr= doSplit(c, v);
-   nNs= new Ns(arr, K_NODE, true);
-   nPath= null;
-   nVal= arr;
-   run(a, 3);
-   v= nNs.v;
-   if (!isArr(v)) fail(RUNTIME, "ATSPLIT result must be an array");
-   v= join(c, v);
-   nNs= sN;
-   nPath= sP;
-   put(t.n, t.k, v, true);
+function atsplit(action) {
+   var path= pathOf(action[1], X_NODE), config, value, dest, arr, savedNs= nodeNs, savedPath= nodePath;
+   if (path.i != X_NODE) fail(INVALID, E_CONTEXT);
+   config= splitSpec(action[2]);
+   value= readPath(path);
+   if (!isStr(value)) fail(RUNTIME, E_TYPE);
+   dest= target(path);
+   arr= doSplit(config, value);
+   nodeNs= new Ns(arr, K_NODE, true);
+   nodePath= null;
+   nodeVal= arr;
+   run(action, 3);
+   value= nodeNs.v;
+   if (!isArr(value)) fail(RUNTIME, E_TYPE);
+   value= join(config, value);
+   nodeNs= savedNs;
+   nodePath= savedPath;
+   put(dest.n, dest.k, value, true);
    sync();
 }
 
@@ -2643,240 +2683,237 @@ function atsplit(a) {
  */
 var levels= ["info", "warn", "fail"];
 
-function run(a, i) {
-   for (; i < a.length; i++) act(a[i]);
+function run(action, from) {
+   for (; from < sizeOf(action); from++) act(action[from]);
 }
 
 /* Store a value by deep copy at a resolved path. */
-function store(p, v, m) {
-   var t= target(p);
-   put(t.n, t.k, copy(v, t.n.k == K_NODE), true);
-   if (putArr && putApp) appendMeta(putArr, m);
+function store(path, value, item) {
+   var dest= target(path);
+   put(dest.n, dest.k, copy(value, dest.n.k == K_NODE), true);
+   if (putArray && putAppended) appendMeta(putArray, item);
 }
 
-function act(a) {
-   var ent, id, n, sT= tNs, sO= tOver, i, v, x, p, sN, sP, sV, sC, sS, m, ks, k, sA;
-   if (!isDir(a)) fail(INVALID, "Expected an action");
-   sA= at;
-   at= a;
-   ent= entry(a, 1);
-   id= ent.i;
-   n= a.length;
+function act(action) {
+   var def, opcode, length, savedTemp= tempNs, savedOver= tempOver, i, value, temp, path, savedNs, savedPath, savedVal, savedConst, savedOuter, item, keyList, key, savedDir;
+   if (!isDir(action)) fail(INVALID, E_CONTEXT);
+   savedDir= currentDir;
+   currentDir= action;
+   def= entry(action, 1);
+   opcode= def.i;
+   length= sizeOf(action);
    enter();
-   check(a, ent);
+   check(action, def);
    use(1, 64, 2);
-   tNs= new Ns({}, K_TEMP, true);
-   tOver= null;
-   switch (id) {
+   tempNs= new Ns({}, K_TEMP, true);
+   tempOver= null;
+   switch (opcode) {
    case A_JGRAFT:
-      m= a[1];
-      if (typeOf(m) != T_OBJ) fail(INVALID, "JGRAFT metadata must be an object");
-      if (owns(m, "v")) {
-         if (!isInt(m.v)) fail(INVALID, "JGRAFT version must be an integer");
-         if (m.v != 1) fail(UNSUPPORTED, "Unsupported JGraft version");
+      item= action[1];
+      if (typeOf(item) != T_OBJ) fail(INVALID, E_TYPE);
+      if (owns(item, "v")) {
+         if (!isInt(item.v)) fail(INVALID, E_VERSION);
+         if (item.v != 1) fail(UNSUPPORTED, E_VERSION);
       }
-      for (ks= keys(m), i= 0; i < ks.length; i++) {
-         k= ks[i];
-         if (/^[a-z][A-Za-z0-9]*$/.test(k) && (k == "writer" || k == "comment"? typeof m[k] != "string" : k != "v" && k != "const"))
-            fail(INVALID, "Invalid JGRAFT metadata");
+      for (keyList= keys(item), i= 0; i < sizeOf(keyList); i++) {
+         key= keyList[i];
+         if (/^[a-z][A-Za-z0-9]*$/.test(key) && (key == "writer" || key == "comment"? !isStr(item[key]) : key != "v" && key != "const"))
+            fail(INVALID, E_VALUE);
       }
-      sC= cNs;
-      sS= sNs;
-      if (owns(m, "const")) {
-         x= m["const"];
-         if (!isArr(x) || x.length % 2) fail(INVALID, "JGRAFT const must be an array of pairs");
-         for (i= 0; i < x.length; i+= 2) chk(x[i], "l"), chk(x[i + 1], "v");
-         cNs= new Ns(shallow(cNs.v), K_CONST, true);
-         for (i= 0; i < x.length; i+= 2) set(cNs.v, String(x[i]), copy(val(x[i + 1])));
+      savedConst= constNs;
+      savedOuter= stashNs;
+      if (owns(item, "const")) {
+         temp= item["const"];
+         if (!isArr(temp) || sizeOf(temp) % 2) fail(INVALID, E_ARGS);
+         for (i= 0; i < sizeOf(temp); i+= 2) chk(temp[i], "l"), chk(temp[i + 1], "v");
+         constNs= new Ns(shallow(constNs.v), K_CONST, true);
+         for (i= 0; i < sizeOf(temp); i+= 2) set(constNs.v, String(temp[i]), copy(val(temp[i + 1])));
       }
-      sNs= new Ns({}, K_STASH, true);
-      run(a, 2);
-      cNs= sC;
-      sNs= sS;
+      stashNs= new Ns({}, K_STASH, true);
+      run(action, 2);
+      constNs= savedConst;
+      stashNs= savedOuter;
       break;
    case A_RAISE:
-      v= a[1];
-      for (i= 0; i < 3 && v !== i && v !== levels[i]; i++);
-      if (i > 2) fail(INVALID, "Invalid RAISE level");
-      m= av(a, 2, "s");
-      if (/[\x00-\x1f\x7f-\x9f\ufdd0-\ufdef\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?:[^\ud800-\udbff]|^)[\udc00-\udfff]|[\ud83f\ud87f\ud8bf\ud8ff\ud93f\ud97f\ud9bf\ud9ff\uda3f\uda7f\udabf\udaff\udb3f\udb7f\udbbf\udbff][\udffe\udfff]/.test(m))
-         fault("RAISE message contains forbidden characters");
-      x= {level: levels[i], message: m};
-      if (n > 3) x.data= copy(val(a[3]), 1);
-      logs.push(x);
-      if (i > 1) fail(NO_MATCH, m);
+      value= action[1];
+      for (i= 0; i < 3 && value !== i && value !== levels[i]; i++);
+      if (i > 2) fail(INVALID, E_VALUE);
+      item= av(action, 2, "s");
+      if (/[\x00-\x1f\x7f-\x9f\ufdd0-\ufdef\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?:[^\ud800-\udbff]|^)[\udc00-\udfff]|[\ud83f\ud87f\ud8bf\ud8ff\ud93f\ud97f\ud9bf\ud9ff\uda3f\uda7f\udabf\udaff\udb3f\udb7f\udbbf\udbff][\udffe\udfff]/.test(item))
+         fault(E_VALUE);
+      temp= {level: levels[i], message: item};
+      if (length > 3) temp.data= copy(val(action[3]), 1);
+      logs.push(temp);
+      if (i > 1) fail(NO_MATCH, item);
       break;
    case A_AT:
-      p= pathOf(a[1], X_NODE);
-      if (p.i != X_NODE) fail(INVALID, "AT cannot leave the current node");
-      sP= nPath;
-      v= readPath(p);
-      if (v === undefined) fail(RUNTIME, "AT path does not exist");
-      nPath= walkCell;
-      nVal= v;
-      run(a, 2);
-      nPath= sP;
+      path= pathOf(action[1], X_NODE);
+      if (path.i != X_NODE) fail(INVALID, E_CONTEXT);
+      savedPath= nodePath;
+      value= readPath(path);
+      if (value === undefined) fail(RUNTIME, E_PATH);
+      nodePath= walkCell;
+      nodeVal= value;
+      run(action, 2);
+      nodePath= savedPath;
       sync();
       break;
    case A_MATCH:
-      v= tryMatch(a[1], 1);
-      if (!v) fail(NO_MATCH, "MATCH failed");
-      sS= pNs;
-      pNs= new Ns(v, K_CAP);
-      run(a, 2);
-      pNs= sS;
+      value= tryMatch(action[1], 1);
+      if (!value) fail(NO_MATCH, "MATCH failed");
+      savedOuter= capNs;
+      capNs= new Ns(value, K_CAP);
+      run(action, 2);
+      capNs= savedOuter;
       break;
    case A_IF:
-      for (i= 1; i + 1 < n; i+= 2) {
-         v= tryMatch(a[i], 1);
-         if (v) {
-            sS= pNs;
-            pNs= new Ns(v, K_CAP);
-            act(a[i + 1]);
-            pNs= sS;
+      for (i= 1; i + 1 < length; i+= 2) {
+         value= tryMatch(action[i], 1);
+         if (value) {
+            savedOuter= capNs;
+            capNs= new Ns(value, K_CAP);
+            act(action[i + 1]);
+            capNs= savedOuter;
             break;
          }
       }
-      if (i + 1 == n) act(a[i]);
+      if (i + 1 == length) act(action[i]);
       break;
    case A_COPY:
-      for (i= 1; i < n; i+= 2) {
-         v= val(a[i]);
-         x= rm;
-         store(pathOf(a[i + 1], X_NODE), v, x);
+      for (i= 1; i < length; i+= 2) {
+         value= val(action[i]);
+         temp= refMeta;
+         store(pathOf(action[i + 1], X_NODE), value, temp);
          sync();
       }
       break;
    case A_WHILE:
-      while (av(a, 1, "b")) {
+      while (av(action, 1, "b")) {
          use(1);
-         run(a, 2);
+         run(action, 2);
       }
       break;
    case A_CALL:
-      m= fetch(pathOf(a[1], X_CONST));
-      if (!(m instanceof Macro) || m.k != X_ACT) fail(RUNTIME, "CALL requires an action macro");
-      sS= sNs;
-      sNs= new Ns(shallow(sS.v), K_STASH, sS.o === true? true : {a: sS.o.a, c: shallow(sS.o.c)});
-      x= {};
-      for (i= 2; i < n; i+= 2) {
-         k= String(a[i]);
-         v= copy(val(a[i + 1]));
-         put(sNs, [k], v, true);
-         x["$" + k]= 1;
+      item= fetch(pathOf(action[1], X_CONST));
+      if (!(item instanceof Macro) || item.k != X_ACT) fail(RUNTIME, E_TYPE);
+      savedOuter= stashNs;
+      stashNs= new Ns(shallow(savedOuter.v), K_STASH, savedOuter.o === true? true : {a: savedOuter.o.a, c: shallow(savedOuter.o.c)});
+      temp= {};
+      for (i= 2; i < length; i+= 2) {
+         key= String(action[i]);
+         value= copy(val(action[i + 1]));
+         put(stashNs, [key], value, true);
+         temp["$" + key]= 1;
       }
-      act(m.b);
+      act(item.b);
       // deep changes below properties that were not overridden survive the call
-      ks= keys(sS.v);
-      for (i= 0; i < ks.length; i++) {
-         k= ks[i];
-         if (!x["$" + k] && owns(sNs.v, k)) {
-            v= ownChild(sNs.o, k);
-            put(sS, [k], get(sNs.v, k), v === undefined? false : v);
+      keyList= keys(savedOuter.v);
+      for (i= 0; i < sizeOf(keyList); i++) {
+         key= keyList[i];
+         if (!temp["$" + key] && owns(stashNs.v, key)) {
+            value= ownChild(stashNs.o, key);
+            put(savedOuter, [key], get(stashNs.v, key), value === undefined? false : value);
          }
       }
-      sNs= sS;
+      stashNs= savedOuter;
       break;
    default:
-      actMore(a, id, n);
+      actMore(action, opcode, length);
    }
-   tNs= sT;
-   tOver= sO;
-   at= sA;
+   tempNs= savedTemp;
+   tempOver= savedOver;
+   currentDir= savedDir;
    depth--;
 }
 
 /* Ownership node at a path. */
-function ownAt(ns, ks) {
-   var o= ns.o, i;
-   for (i= 0; i < ks.length; i++) o= ownChild(o, !i && ns.k && typeof ks[0] == "number"? String(ks[0]) : ks[i]);
-   return o;
+function ownAt(ns, keyList) {
+   var own= ns.o, i;
+   for (i= 0; i < sizeOf(keyList); i++) own= ownChild(own, !i && ns.k && isNum(keyList[0])? String(keyList[0]) : keyList[i]);
+   return own;
 }
 
 /* The metadata record of an array we own, created on demand. */
-function meta(a) {
-   if (!a[META]) {
+function meta(array) {
+   if (!array[META]) {
       use(1, 64, 1);
-      a[META]= {};
+      array[META]= {};
    }
-   return a[META];
+   return array[META];
 }
 
 /* MOVE: relocate values without copying.  Array deletions and half-index
  * insertions are queued on the array and applied once at the end.
  */
-function move(a) {
-   var n= a.length, i, s, d, sp, dp, t, v, o, c, k, m, touched= [], h, x, j, q, r, on, L, list;
-   for (i= 1; i < n; i++) {
-      s= a[i];
-      if (s !== null && !(typeof s == "number" && isFinite(s) && i % 2 == 0)) chk(s, "p");
+function move(action) {
+   var length= sizeOf(action), i, source, dest, srcPath, dstPath, place, value, own, container, key, item, touched= [], entry, temp, j, queues, rebuilt, ownRecord, oldLength, list;
+   // The metadata of an array (the container at the current place), set up to queue work.
+   function pending(container) {
+      var record= meta(container);
+      if (!record.d) {
+         record.d= {};
+         record.q= [];
+         record.on= ownNode(place.n, place.k.slice(0, -1));
+         touched.push(container);
+      }
+      return record;
+   }
+   for (i= 1; i < length; i++) {
+      source= action[i];
+      if (source !== null && !(isNum(source) && isFinite(source) && i % 2 == 0)) chk(source, "p");
    }
    try {
-      for (i= 1; i < n; i+= 2) {
-         s= a[i];
-         d= a[i + 1];
-         sp= s === null? null : pathOf(s, X_NODE);
-         dp= d === null? null : pathOf(d, X_NODE, 1);
-         v= null;
-         o= true;
-         m= 0;
-         if (sp) {
-            t= target(sp);
-            if (!t.k.length && (t.n.k || sp.i != X_NODE)) fault("Cannot move a namespace root", sp.lit);
-            v= readPath(sp);
-            if (v === undefined) fail(RUNTIME, "MOVE source does not exist");
-            if (dp) target(dp);
-            o= ownAt(t.n, t.k);
-            if (sp.i == X_NODE && !sp.k.length) put(t.n, t.k, undefined, undefined);
+      for (i= 1; i < length; i+= 2) {
+         source= action[i];
+         dest= action[i + 1];
+         srcPath= source === null? null : pathOf(source, X_NODE);
+         dstPath= dest === null? null : pathOf(dest, X_NODE, 1);
+         value= null;
+         own= true;
+         item= 0;
+         if (srcPath) {
+            place= target(srcPath);
+            if (!sizeOf(place.k) && (place.n.k || srcPath.i != X_NODE)) fault(E_ROOT, srcPath.lit);
+            value= readPath(srcPath);
+            if (value === undefined) fail(RUNTIME, E_PATH);
+            if (dstPath) target(dstPath);
+            own= ownAt(place.n, place.k);
+            if (srcPath.i == X_NODE && !sizeOf(srcPath.k)) put(place.n, place.k, undefined, undefined);
             else {
-               c= put(t.n, t.k, 0, 0, 1);
-               k= stepKey;
-               if (isArr(c)) {
-                  if (k < 0) k+= c.length;
-                  x= meta(c);
-                  if (!x.d) {
-                     x.d= {};
-                     x.q= [];
-                     x.on= ownNode(t.n, t.k.slice(0, -1));
-                     touched.push(c);
-                  }
-                  x.d[k]= 1;
-                  m= getM(c, k);
+               container= put(place.n, place.k, 0, 0, 1);
+               key= stepKey;
+               if (isArr(container)) {
+                  if (key < 0) key+= sizeOf(container);
+                  pending(container).d[key]= 1;
+                  item= getM(container, key);
                }
-               else del(c, k);
+               else del(container, key);
             }
          }
-         if (dp) {
-            t= target(dp);
-            k= t.k[t.k.length - 1];
-            if (typeof k == "number" && !isInt(k)) {
-               c= put(t.n, t.k, 0, 0, 1);
-               if (!isArr(c)) fail(RUNTIME, "Half index requires an array");
-               if (k < -0.5) k+= c.length;
-               if (k < -0.5 || k > c.length - 0.5) fail(RUNTIME, "Half index out of range");
-               x= meta(c);
-               if (!x.d) {
-                  x.d= {};
-                  x.q= [];
-                  x.on= ownNode(t.n, t.k.slice(0, -1));
-                  touched.push(c);
-               }
+         if (dstPath) {
+            place= target(dstPath);
+            key= place.k[sizeOf(place.k) - 1];
+            if (isNum(key) && !isInt(key)) {
+               container= put(place.n, place.k, 0, 0, 1);
+               if (!isArr(container)) fail(RUNTIME, E_PATH);
+               if (key < -0.5) key+= sizeOf(container);
+               if (key < -0.5 || key > sizeOf(container) - 0.5) fail(RUNTIME, E_PATH);
                use(1, 32, 1);
-               x.q.push([k, v, m]);
+               pending(container).q.push([key, value, item]);
             }
             else {
-               if (!t.k.length && t.n.k) fault("Cannot replace a namespace root", dp.lit);
-               if (special && t.n.k == K_NODE && typeOf(v) & (T_ARR | T_OBJ | T_DATE | T_MAC)) {
-                  v= copy(v, 1);
-                  o= true;
+               if (!sizeOf(place.k) && place.n.k) fault(E_ROOT, dstPath.lit);
+               if (special && place.n.k == K_NODE && typeOf(value) & (T_ARR | T_OBJ | T_DATE | T_MAC)) {
+                  value= copy(value, 1);
+                  own= true;
                }
-               put(t.n, t.k, v, o);
-               if (putArr) {
-                  if (putApp) appendMeta(putArr, m);
-                  else if (putRev) {
+               put(place.n, place.k, value, own);
+               if (putArray) {
+                  if (putAppended) appendMeta(putArray, item);
+                  else if (putRevived) {
                      // a revived slot counts as an insertion when the array is rebuilt
-                     x= putArr[META];
-                     (x.f || (x.f= {}))[stepKey]= m;
+                     temp= putArray[META];
+                     (temp.f || (temp.f= {}))[stepKey]= item;
                   }
                }
             }
@@ -2885,114 +2922,113 @@ function move(a) {
       }
    }
    finally {
-      for (i= 0; i < touched.length; i++) {
-         c= touched[i];
-         x= c[META];
-         L= c.length;
-         use(L + x.q.length, (L + x.q.length) * 8, 1);
-         q= {};
-         for (j= 0; j < x.q.length; j++) {
-            h= x.q[j];
-            (q[h[0]] || (q[h[0]]= [])).push(h);
+      for (i= 0; i < sizeOf(touched); i++) {
+         container= touched[i];
+         temp= container[META];
+         oldLength= sizeOf(container);
+         use(oldLength + sizeOf(temp.q), (oldLength + sizeOf(temp.q)) * 8, 1);
+         queues= {};
+         for (j= 0; j < sizeOf(temp.q); j++) {
+            entry= temp.q[j];
+            (queues[entry[0]] || (queues[entry[0]]= [])).push(entry);
          }
          // surviving elements in index order, each followed by what was queued after it
-         r= [];
+         rebuilt= [];
          list= [];
-         for (j= -1; j < L; j++) {
-            if (j >= 0 && !x.d[j]) {
-               r.push(c[j]);
-               list.push(x.f && hasOwn.call(x.f, j)? x.f[j] : getM(c, j));
+         for (j= -1; j < oldLength; j++) {
+            if (j >= 0 && !temp.d[j]) {
+               rebuilt.push(container[j]);
+               list.push(temp.f && hasOwn.call(temp.f, j)? temp.f[j] : getM(container, j));
             }
-            if ((h= q[j + 0.5]))
-               for (k= 0; k < h.length; k++) {
-                  r.push(h[k][1]);
-                  list.push(h[k][2]);
+            if ((entry= queues[j + 0.5]))
+               for (key= 0; key < sizeOf(entry); key++) {
+                  rebuilt.push(entry[key][1]);
+                  list.push(entry[key][2]);
                }
          }
-         delete x.d;
-         delete x.q;
-         delete x.f;
-         on= x.on;
-         delete x.on;
-         c.length= 0;
-         for (j= 0; j < r.length; j++) c[j]= r[j];
-         if (on && on !== true) {
-            on.a= false;
-            on.c= {};
+         delete temp.d;
+         delete temp.q;
+         delete temp.f;
+         ownRecord= temp.on;
+         delete temp.on;
+         container.length= 0;
+         for (j= 0; j < sizeOf(rebuilt); j++) container[j]= rebuilt[j];
+         if (ownRecord && ownRecord !== true) {
+            ownRecord.a= false;
+            ownRecord.c= {};
          }
-         setMetas(c, list, x.o);
-         if (c[META] && !hasKeys(c[META])) delete c[META];
+         setMetas(container, list, temp.o);
+         if (container[META] && !hasKeys(container[META])) delete container[META];
       }
    }
-   if (nVal === undefined) fail(RUNTIME, "MOVE left the current node undefined");
+   if (nodeVal === undefined) fail(RUNTIME, E_ROOT);
 }
 
-function hasKeys(o) {
-   var k;
-   for (k in o) if (hasOwn.call(o, k)) return 1;
+function hasKeys(object) {
+   var key;
+   for (key in object) if (hasOwn.call(object, key)) return 1;
 }
 
 /* Make the ownership node of an owned container explicit and return it. */
-function ownNode(ns, ks) {
-   explicit(ns, ks);
-   return ownAt(ns, ks);
+function ownNode(ns, keyList) {
+   explicit(ns, keyList);
+   return ownAt(ns, keyList);
 }
 
 /* SPLICE: replace a span of an array in place. */
-function splice(a) {
-   var n= a.length, p= pathOf(a[1], X_NODE), src= a[2], c, t, v, i, L, o, m, arr, r= [], ks, lit= litSpan(src), on, list;
-   if (!isDir(src) && typeOf(src) != T_OBJ) chk(src, "i");
-   c= opts(src, spanSpec);
-   t= target(p);
-   ks= t.k;
-   if (typeof c == "number") {
-      if (!isInt(c)) fault("SPLICE length must be an integer");
-      if (!p.k.length) fault("SPLICE cannot address the current node as an element", p.lit && !isDir(src));
-      arr= walk(t.n.v, ks.slice(0, -1));
-      if (!isArr(arr)) fail(RUNTIME, "SPLICE target is not an array element");
-      L= arr.length;
-      o= ks[ks.length - 1];
-      if (o === false) o= L;
-      if (typeof o != "number") fail(RUNTIME, "SPLICE target is not an array element");
-      if (o < 0) o+= L;
-      m= c < 0? L + c : o + c;
-      if (o < 0 || o > L || m < o || m > L) fail(RUNTIME, "SPLICE span is outside the array");
-      ks= ks.slice(0, -1);
+function splice(action) {
+   var length= sizeOf(action), path= pathOf(action[1], X_NODE), src= action[2], options, dest, value, i, arrayLength, from, to, arr, replacements= [], keyList, literal= litSpan(src), ownRecord, list;
+   options= opts(src, spanSpec);
+   dest= target(path);
+   keyList= dest.k;
+   if (isNum(options)) {
+      if (!isInt(options)) fault(E_TYPE);
+      if (!sizeOf(path.k)) fault(E_ROOT, path.lit && !isDir(src));
+      arr= walk(dest.n.v, keyList.slice(0, -1));
+      if (!isArr(arr)) fail(RUNTIME, E_TYPE);
+      arrayLength= sizeOf(arr);
+      from= keyList[sizeOf(keyList) - 1];
+      if (from === false) from= arrayLength;
+      if (!isNum(from)) fail(RUNTIME, E_TYPE);
+      if (from < 0) from+= arrayLength;
+      to= options < 0? arrayLength + options : from + options;
+      if (from < 0 || from > arrayLength || to < from || to > arrayLength) fail(RUNTIME, E_VALUE);
+      keyList= keyList.slice(0, -1);
    }
-   else if (typeOf(c) == T_OBJ) {
-      if (owns(c, "path")) ks= ks.concat(c.path);
-      arr= walk(t.n.v, ks);
-      if (!isArr(arr)) fail(RUNTIME, "SPLICE target is not an array");
-      L= arr.length;
-      v= span(c, L, lit);
-      o= v[0];
-      m= v[1];
+   else if (typeOf(options) == T_OBJ) {
+      if (owns(options, "path")) keyList= keyList.concat(options.path);
+      arr= walk(dest.n.v, keyList);
+      if (!isArr(arr)) fail(RUNTIME, E_TYPE);
+      arrayLength= sizeOf(arr);
+      value= span(options, arrayLength, literal);
+      from= value[0];
+      to= value[1];
    }
-   else fault("Invalid SPLICE options");
+   else fault(E_OPTION);
    list= [];
-   for (i= 3; i < n; i++) {
-      r.push(copy(val(a[i]), t.n.k == K_NODE));
-      list.push(rm);
+   for (i= 3; i < length; i++) {
+      replacements.push(copy(val(action[i]), dest.n.k == K_NODE));
+      list.push(refMeta);
    }
-   arr= put(t.n, ks.concat([0]), 0, 0, 1);
-   use(L + r.length, r.length * 8);
-   v= metas(arr);
-   list= v.slice(0, o).concat(list, v.slice(m));
-   v= arr[META] && arr[META].o;
-   arr.splice.apply(arr, [o, m - o].concat(r));
-   setMetas(arr, list, v);
-   on= ownAt(t.n, ks);
-   if (on && on !== true) {
-      on.a= false;
-      on.c= {};
+   arr= put(dest.n, keyList.concat([0]), 0, 0, 1);
+   use(arrayLength + sizeOf(replacements), sizeOf(replacements) * 8);
+   value= metas(arr);
+   list= value.slice(0, from).concat(list, value.slice(to));
+   value= arr[META] && arr[META].o;
+   arr.splice.apply(arr, [from, to - from].concat(replacements));
+   setMetas(arr, list, value);
+   ownRecord= ownAt(dest.n, keyList);
+   if (ownRecord && ownRecord !== true) {
+      ownRecord.a= false;
+      ownRecord.c= {};
    }
    sync();
 }
 
-function actMore(a, id, n) {
-   if (id == A_MOVE) move(a);
-   else if (id == A_SPLICE) splice(a);
-   else atsplit(a);
+function actMore(action, opcode, length) {
+   if (opcode == A_MOVE) move(action);
+   else if (opcode == A_SPLICE) splice(action);
+   else atsplit(action);
 }
 
 
@@ -3001,15 +3037,15 @@ function actMore(a, id, n) {
  * Public API
  */
 function JGraft(graft, config) {
-   var k, l= {};
+   var key, limits= {};
    if (!(this instanceof JGraft)) return new JGraft(graft, config);
-   for (k in defaults) if (hasOwn.call(defaults, k)) l[k]= defaults[k];
+   for (key in defaults) if (hasOwn.call(defaults, key)) limits[key]= defaults[key];
    if (config && config.limits)
-      for (k in defaults)
-         if (hasOwn.call(config.limits, k) && typeof config.limits[k] == "number" && !(config.limits[k] < 0))
-            l[k]= config.limits[k];
+      for (key in defaults)
+         if (hasOwn.call(config.limits, key) && isNum(config.limits[key]) && !(config.limits[key] < 0))
+            limits[key]= config.limits[key];
    this.graft= graft;
-   this._limits= l;
+   this._limits= limits;
    this.forbidProto= config && typeof config.forbidProto == "boolean"? config.forbidProto : brokenProto;
    this.logs= null;
    this.counts= null;
@@ -3017,66 +3053,66 @@ function JGraft(graft, config) {
 
 /* Does this engine fail to keep "__proto__" as an ordinary own property? */
 var brokenProto= (function() {
-   var o= {}, r= true;
+   var probe= {}, broken= true;
    try {
       if (defineProperty && getDescriptor) {
-         defineProperty(o, "__proto__", {value: 1, writable: true, enumerable: true, configurable: true});
-         r= !(getDescriptor(o, "__proto__") && getDescriptor(o, "__proto__").value === 1 && hasOwn.call(o, "__proto__")
+         defineProperty(probe, "__proto__", {value: 1, writable: true, enumerable: true, configurable: true});
+         broken= !(getDescriptor(probe, "__proto__") && getDescriptor(probe, "__proto__").value === 1 && hasOwn.call(probe, "__proto__")
             && typeof JSON != "undefined" && hasOwn.call(JSON.parse('{"__proto__":1}'), "__proto__"));
       }
    }
    catch (x) {}
-   return r;
+   return broken;
 })();
 
 JGraft.prototype.apply= function(input, options) {
-   var l= this._limits, root, error, k, out, self= this, x;
+   var limits= this._limits, root, error, key, out, self= this, failure;
    function counts() {
-      return {ops: Math.ceil(ops), mem: mem, new_obj: objs, depth: depthPeak};
+      return {ops: Math.ceil(ops), mem: mem, new_obj: objects, depth: depthPeak};
    }
    if (ops !== undefined) throw new Error("JGraft.apply is not reentrant");
-   ops= mem= objs= depth= depthPeak= 0;
-   opsMax= l.ops; memMax= l.mem; objsMax= l.new_obj; depthMax= l.depth;
+   ops= mem= objects= depth= depthPeak= 0;
+   opsMax= limits.ops; memMax= limits.mem; objectsMax= limits.new_obj; depthMax= limits.depth;
    forbidProto= this.forbidProto;
    logs= this.logs= [];
-   root= nNs= new Ns(input, K_NODE);
-   nPath= capBase= tOver= null;
-   nVal= input;
-   cNs= new Ns({}, K_CONST, true);
-   sNs= new Ns({}, K_STASH, true);
-   tNs= new Ns({}, K_TEMP, true);
-   pNs= new Ns({}, K_CAP, true);
-   mIs= false;
-   mRx= sink= AM= special= at= 0;
+   root= nodeNs= new Ns(input, K_NODE);
+   nodePath= capBase= tempOver= null;
+   nodeVal= input;
+   constNs= new Ns({}, K_CONST, true);
+   stashNs= new Ns({}, K_STASH, true);
+   tempNs= new Ns({}, K_TEMP, true);
+   capNs= new Ns({}, K_CAP, true);
+   isMode= false;
+   rxMode= sink= matcher= special= currentDir= 0;
    try {
       use(1);
-      if (!isDir(this.graft) || entry(this.graft, 1).i != A_JGRAFT) fail(INVALID, "A graft must be a JGRAFT action");
+      if (!isDir(this.graft) || entry(this.graft, 1).i != A_JGRAFT) fail(INVALID, E_CONTEXT);
       act(this.graft);
       out= finish(root, options && options.clone);
    }
    catch (caught) {
-      x= caught;
-      if (!(x instanceof Failure) && x && (x instanceof RangeError || /stack|recursion/i.test(String(x.message))))
-         x= new Failure(RESOURCE, "depth");
-      if (x instanceof Failure) {
-         error= new Error(codeNames[x.c] + ": " + x.message);
+      failure= caught;
+      if (!(failure instanceof Failure) && failure && (failure instanceof RangeError || /stack|recursion/i.test(String(failure.message))))
+         failure= new Failure(RESOURCE, "depth");
+      if (failure instanceof Failure) {
+         error= new Error(codeNames[failure.c] + ": " + failure.message);
          error.name= "JGraftError";
-         error.code= codeNames[x.c];
-         if (x.c == RESOURCE) error.resource= x.message;
+         error.code= codeNames[failure.c];
+         if (failure.c == RESOURCE) error.resource= failure.message;
          error.limits= {};
-         for (k in l) if (hasOwn.call(l, k)) error.limits[k]= l[k];
+         for (key in limits) if (hasOwn.call(limits, key)) error.limits[key]= limits[key];
          error.logs= logs;
          error.counts= this.counts= counts();
          // the diagnostics below must not fail on the budget that just ran out
-         opsMax= memMax= objsMax= depthMax= 1 / 0;
+         opsMax= memMax= objectsMax= depthMax= 1 / 0;
          try {
-            error.inputPath= cellKeys(nPath);
-            error.graftPath= locate(this.graft, at, []);
+            error.inputPath= cellKeys(nodePath);
+            error.graftPath= locate(this.graft, currentDir, []);
             error.partial= finish(root);
          }
          catch (ignored) {}
       }
-      else error= x;
+      else error= failure;
    }
    if (!error) this.counts= counts();
    ops= undefined;
@@ -3084,15 +3120,15 @@ JGraft.prototype.apply= function(input, options) {
    return out;
 };
 
-/* Path of directive d within the graft g, by identity; undefined if absent. */
-function locate(g, d, path) {
-   var i, ks, r;
-   if (g === d) return path;
-   if (isArr(g)) {
-      for (i= 0; i < g.length; i++) if ((r= locate(g[i], d, path.concat(i)))) return r;
+/* Path of the wanted directive within a part of the graft, by identity; undefined if absent. */
+function locate(part, wanted, path) {
+   var i, prop, result;
+   if (part === wanted) return path;
+   if (isArr(part)) {
+      for (i= 0; i < sizeOf(part); i++) if ((result= locate(part[i], wanted, path.concat(i)))) return result;
    }
-   else if (typeOf(g) == T_OBJ)
-      for (ks in g) if (hasOwn.call(g, ks) && (r= locate(g[ks], d, path.concat(ks)))) return r;
+   else if (typeOf(part) == T_OBJ)
+      for (prop in part) if (hasOwn.call(part, prop) && (result= locate(part[prop], wanted, path.concat(prop)))) return result;
 }
 
 /* Prepare the output tree for the caller: remove array metadata from the
@@ -3103,14 +3139,14 @@ function finish(root, clone) {
    return clone? copy(root.v, 1) : root.v;
 }
 
-function strip(v, o) {
-   var t= typeOf(v), i, ks;
-   if (!o || !(t & (T_ARR | T_OBJ))) return;
-   if (t == T_ARR) {
-      if (v[META]) delete v[META];
-      for (i= 0; i < v.length; i++) strip(v[i], ownChild(o, i));
+function strip(value, own) {
+   var type= typeOf(value), i, keyList;
+   if (!own || !(type & (T_ARR | T_OBJ))) return;
+   if (type == T_ARR) {
+      if (value[META]) delete value[META];
+      for (i= 0; i < sizeOf(value); i++) strip(value[i], ownChild(own, i));
    }
-   else for (ks= keys(v), i= 0; i < ks.length; i++) strip(get(v, ks[i]), ownChild(o, ks[i]));
+   else for (keyList= keys(value), i= 0; i < sizeOf(keyList); i++) strip(get(value, keyList[i]), ownChild(own, keyList[i]));
 }
 
 global.JGraft= JGraft;

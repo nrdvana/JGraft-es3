@@ -5,7 +5,7 @@ written for size and for JavaScript engines of the early 2010s. It uses strict
 mode and ES3 syntax, and relies on a few ES5 runtime facilities
 (`Object.defineProperty` and `Object.getOwnPropertyDescriptor` when a property
 named `__proto__` has to be handled). It is tested on PhantomJS 1.9, Node 0.10
-and current Node. Minified it is about 44 KB (18 KB gzipped).
+and current Node. Minified it is about 39 KB (17 KB gzipped).
 
 All eleven actions and all sixty-seven expressions of the specification are
 implemented, including JavaScript `Date` support. The optional "undo" graft
@@ -66,7 +66,7 @@ A failed application throws an `Error` whose `name` is `"JGraftError"`, with:
 | Property | Content |
 | --- | --- |
 | `code` | `NO_MATCH`, `RUNTIME_ERROR`, `INVALID_GRAFT`, `UNSUPPORTED_GRAFT` or `RESOURCE_LIMIT` |
-| `message` | The code and a short explanation |
+| `message` | The code and a short category such as "wrong type" or "no such path" |
 | `graftPath` | Indexes from the root of the graft to the failing directive |
 | `inputPath` | Path of the current node in the data when it failed |
 | `partial` | The data as edited so far; may share subtrees with the input |
