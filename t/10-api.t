@@ -21,11 +21,11 @@ TAP(function(t) {
       error= caught;
    }
    t.ok(error instanceof Error, 'failed application throws an Error');
-   t.is(error.code, 'INVALID_TARGET', 'error carries a specification code');
+   t.is(error.code, 'RUNTIME_ERROR', 'error carries a specification code');
    t.is(error.partial.value, 2, 'error exposes the preceding edits');
    t.is(error.counts, graft.counts, 'error retains counts for this attempt');
    t.is(error.graftPath.join('.'), '2.3', 'error identifies the failing expression');
-   t.is(error.inputPath.join('.'), 'missing', 'error identifies the missing source');
+   t.is(error.inputPath.join('.'), '', 'error identifies the current node');
    t.is(input.value, undefined, 'partial edits do not escape into input');
    previous= error;
    // The same instance can succeed on compatible input after a failed attempt.

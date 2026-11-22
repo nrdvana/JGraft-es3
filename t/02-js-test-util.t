@@ -37,12 +37,12 @@ TAP(function(t) {
       var test= fixture(input, 'result');
       if (error) {
          delete test.output;
-         test.errors= {INVALID_TARGET: true};
+         test.errors= {RUNTIME_ERROR: true};
       }
       var result= check(test, function(input) {
          mutate(input);
          if (error)
-            throw {code: 'INVALID_TARGET'};
+            throw {code: 'RUNTIME_ERROR'};
          return 'result';
       });
       t.ok(!result.success, name);
@@ -50,7 +50,7 @@ TAP(function(t) {
    }
 
    t.subtest('portable log expectations', function(t) {
-      var record={level:0,message:'message'}, test;
+      var record={level:"info",message:'message'}, test;
       function logged(input,graft,limits,logs) {logs.push(record);return input;}
       test=fixture(null,null);test.logs=[record];
       t.ok(check(test,logged).success,'custom executors can append observed records');
@@ -60,19 +60,19 @@ TAP(function(t) {
       t.ok(check(test,function(input) {return input;}).success,'empty matches empty');
       delete test.logs;
       t.ok(check(test,logged).success,'omitted logs leave messages unchecked');
-      test.logs=[{level:1,message:'message'}];
+      test.logs=[{level:"warn",message:'message'}];
       t.ok(!check(test,logged).success,'levels are compared');
-      test.logs=[{level:0,message:'different'}];
+      test.logs=[{level:"info",message:'different'}];
       t.ok(!check(test,logged).success,'messages are compared');
-      test.logs=[{level:0,message:'message',data:null}];
+      test.logs=[{level:"info",message:'message',data:null}];
       t.ok(!check(test,logged).success,'absent data differs from null');
-      test.logs=[{level:0,message:'message',data:{x:[1]}}];
+      test.logs=[{level:"info",message:'message',data:{x:[1]}}];
       t.ok(!check(test,function(input,graft,limits,logs) {
-         logs.push({level:0,message:'message',data:{x:[2]}});return input;
+         logs.push({level:"info",message:'message',data:{x:[2]}});return input;
       }).success,'nested data is compared structurally');
-      test.logs=[record,{level:1,message:'second'}];
+      test.logs=[record,{level:"warn",message:'second'}];
       t.ok(!check(test,function(input,graft,limits,logs) {
-         logs.push({level:1,message:'second'},record);return input;
+         logs.push({level:"warn",message:'second'},record);return input;
       }).success,'record order is significant');
       test=fixture(null);test.errors={NO_MATCH:true};test.logs=[record];
       t.ok(check(test,function(input,graft,limits,logs) {
@@ -89,7 +89,7 @@ TAP(function(t) {
       test.jgraft=['JGRAFT',{v:1},['RAISE','info','message']];
       t.ok(check(test).success,'default adapter omits implementation-specific paths');
       test=fixture(null);test.errors={NO_MATCH:true};
-      test.logs=[{level:2,message:'reason',data:null}];
+      test.logs=[{level:"fail",message:'reason',data:null}];
       test.jgraft=['JGRAFT',{v:1},['RAISE','fail','reason',null]];
       t.ok(check(test).success,'default adapter collects fatal records before propagating errors');
       test=fixture(null,null);test.logs=[];
@@ -145,26 +145,26 @@ TAP(function(t) {
    });
 
    t.subtest('permitted errors and limits', function(t) {
-      var errors= {INVALID_TARGET: true, INVALID_GRAFT: true};
+      var errors= {RUNTIME_ERROR: true, INVALID_GRAFT: true};
       var test= fixture({}, 1, errors);
       t.ok(check(test, function() { return 1; }).success, 'expected output may coexist with permitted errors');
-      t.ok(check(test, function() { throw {code: 'INVALID_TARGET'}; }).success, 'a permitted runtime error passes');
+      t.ok(check(test, function() { throw {code: 'RUNTIME_ERROR'}; }).success, 'a permitted runtime error passes');
       t.ok(check(test, function() { throw {code: 'INVALID_GRAFT'}; }).success, 'a permitted static diagnosis passes');
-      t.ok(check(test, function() { throw 'INVALID_TARGET'; }).success, 'string error codes are supported');
+      t.ok(check(test, function() { throw 'RUNTIME_ERROR'; }).success, 'string error codes are supported');
       t.ok(!check(test, function() { throw {code: 'NO_MATCH'}; }).success, 'an unlisted error fails');
-      t.ok(!check(test, function() { throw new TypeError('INVALID_TARGET'); }).success, 'an ordinary exception is not mistaken for a JGraft error');
+      t.ok(!check(test, function() { throw new TypeError('RUNTIME_ERROR'); }).success, 'an ordinary exception is not mistaken for a JGraft error');
       t.ok(!check(test, function() { throw null; }).success, 'throw null is still an exception');
       t.ok(!check(test, function() { throw undefined; }).success, 'throw undefined is still an exception');
       test= fixture({});
-      test.errors= {INVALID_TARGET: true};
+      test.errors= {RUNTIME_ERROR: true};
       t.ok(!check(test, function() {}).success, 'success is forbidden when no output is specified');
-      test.errors.INVALID_TARGET= false;
-      t.ok(!check(test, function() { throw {code: 'INVALID_TARGET'}; }).success, 'false error flags do not permit an error');
+      test.errors.RUNTIME_ERROR= false;
+      t.ok(!check(test, function() { throw {code: 'RUNTIME_ERROR'}; }).success, 'false error flags do not permit an error');
       test= fixture({}, 1, {RESOURCE_LIMIT: true});
       t.ok(!check(test, function() { return 1; }).success, 'RESOURCE_LIMIT must fail even if output is present');
       t.ok(check(test, function() { throw {code: 'RESOURCE_LIMIT'}; }).success, 'a permitted resource failure passes');
-      test.errors.INVALID_TARGET= true;
-      t.ok(!check(test, function() { throw {code: 'INVALID_TARGET'}; }).success, 'RESOURCE_LIMIT is required even when another error flag is true');
+      test.errors.RUNTIME_ERROR= true;
+      t.ok(!check(test, function() { throw {code: 'RUNTIME_ERROR'}; }).success, 'RESOURCE_LIMIT is required even when another error flag is true');
       test= fixture({}, 1);
       test.limits= {ops: 7};
       var input, graft, limits;
@@ -181,13 +181,13 @@ TAP(function(t) {
          return count;
       }
       var paths= [
-         '../jgraft-spec/conformance/01-copy.json',
-         '../jgraft-spec/conformance/02-move.json',
-         '../jgraft-spec/conformance/03-splice.json'
+         '../jgraft-spec/conformance/01-jgraft-namespaces.json',
+         '../jgraft-spec/conformance/02-copy-move.json',
+         '../jgraft-spec/conformance/03-slice-splice.json'
       ];
       for (var i= 0; i < paths.length; i++) {
          var suite= JSON.parse(TestJGraft.readFile(paths[i]));
-         var result= capture(paths[i], function() { throw 'INVALID_TARGET'; });
+         var result= capture(paths[i], function() { throw 'RUNTIME_ERROR'; });
          t.is(leafCount(result,true), leafCount(suite,false), suite.name + ': every leaf case runs despite failures');
       }
       t.ok(!capture('missing-conformance.json', function() {}).success, 'missing files fail instead of being skipped');
@@ -199,7 +199,7 @@ TAP(function(t) {
       var bad= fixture(1,9), good= fixture(0,0), permitted= fixture(-1);
       bad.name= 'bad';bad.desc= 'Case purpose\nnot ok 999 - description text';
       good.name= 'good';good.desc= 'Passing case purpose';
-      permitted.name= 'allowed error';permitted.errors= {INVALID_TARGET:true};
+      permitted.name= 'allowed error';permitted.errors= {RUNTIME_ERROR:true};
       permitted.desc= 'Permitted error purpose';
       var suite= {version:1,name:'Nested suite',desc:'Collection purpose',tests:[
          {name:'outer',desc:'Outer purpose',tests:[
@@ -216,7 +216,7 @@ TAP(function(t) {
             function execute(t) {
                TestJGraft.runConformanceTests(t,suite,function(input) {
                   calls.push(input);
-                  if (input === -1) throw {code:'INVALID_TARGET'};
+                  if (input === -1) throw {code:'RUNTIME_ERROR'};
                   return input;
                });
             }
@@ -370,11 +370,11 @@ TAP(function(t) {
       var input= {keep:1};
       try {new JGraft(graft).apply(input);} catch (caught) {error=caught;}
       var text= notes(function(test) {TestJGraft.noteError(test,error,{input:input,jgraft:graft,output:7});});
-      t.ok(/JGraftError INVALID_TARGET/.test(text), 'starts with the error class and code');
-      t.ok(/graftPath: \[2, 3\]/.test(text) && /inputPath: \["absent"\]/.test(text), 'prints both recorded paths');
+      t.ok(/JGraftError RUNTIME_ERROR/.test(text), 'starts with the error class and code');
+      t.ok(/graftPath: \[2, 3\]/.test(text) && /inputPath: \[\]/.test(text), 'prints both recorded paths');
       t.ok(/counts:/.test(text) && /limits:/.test(text), 'includes counters and effective limits');
       t.ok(/Graft at recorded path: \["NODE", "absent"\]/.test(text), 'locates the failing graft subtree');
-      t.ok(/Original input at recorded path missing; nearest path: \[\]/.test(text), 'a missing input path is explicit');
+      t.ok(/Original input at recorded path: \{"keep": 1\}/.test(text), 'the input at the current node is shown');
       t.ok(/Partial output: \{"edited": 2, "keep": 1\}/.test(text), 'preceding edits remain visible');
       t.ok(/Expected output: 7/.test(text), 'optional context includes the expected result');
       text= notes(function(test) {TestJGraft.noteError(test,{code:'CUSTOM',message:'first\nsecond',graftPath:[2,9]}, {jgraft:graft});});

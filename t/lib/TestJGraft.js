@@ -188,7 +188,26 @@ TestJGraft.noteError= function(t, error, context) {
    if (error.stack) note(t, error.stack);
 };
 
+// Spec fixtures carry expectations under "lazy" as an optional output plus
+// lowercase flags; inline suites may still use {output, errors, logs}.
+// Only the lazy expectations are used: this implementation has no strict mode.
+var flagCodes= {no_match: "NO_MATCH", runtime_error: "RUNTIME_ERROR", invalid_graft: "INVALID_GRAFT",
+   unsupported_graft: "UNSUPPORTED_GRAFT", resource_limit: "RESOURCE_LIMIT"};
+function normalizeCase(test) {
+   var lazy= test.lazy, result, key;
+   if (!lazy || typeof lazy !== "object" || owns(test, "output") || owns(test, "errors"))
+      return test;
+   result= {name: test.name, desc: test.desc, input: test.input, jgraft: test.jgraft, limits: test.limits,
+      needProto: test.needJsonProto, errors: {}};
+   if (owns(lazy, "output")) result.output= lazy.output;
+   if (owns(lazy, "emits")) result.logs= lazy.emits;
+   for (key in flagCodes)
+      if (owns(lazy, key) && lazy[key] === true) result.errors[flagCodes[key]]= true;
+   return result;
+}
+
 function runCase(t, test, apply, forbidProto) {
+   test= normalizeCase(test);
    t.subtest(test.name, function(t) {
       t._jgraftDescription= test.desc;
       var before, output, error, logs= [], caught= false, code, allowed= test.errors || {};
@@ -207,6 +226,10 @@ function runCase(t, test, apply, forbidProto) {
          t.plan(0, "Host configuration forbids __proto__ properties");
          return;
       }
+      // A host that cannot represent the property may refuse any graft using it;
+      // the suite about that property is marked by forbidProto === 2.
+      if (forbidProto === 2)
+         allowed.UNSUPPORTED_GRAFT= true;
       before= snapshot(test.input);
       try {
          output= apply(test.input, test.jgraft, test.limits, logs);
@@ -374,6 +397,7 @@ function runConformanceTests(t, source, apply) {
          return;
       }
       forbidProto= !apply && new global.JGraft(["JGRAFT", {v: 1}]).forbidProto;
+      if (forbidProto && suite.name.indexOf("__proto__") >= 0) forbidProto= 2;
       for (i= 0; i < suite.tests.length; i++)
          if (owns(suite.tests[i], "tests"))
             runGroup(t, suite.tests[i], apply || applyGraft, forbidProto, countCases(suite.tests[i], false));
