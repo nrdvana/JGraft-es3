@@ -76,6 +76,7 @@ var logs;                            // RAISE records of the current attempt
 var forbidProto;                     // reject "__proto__" keys with UNSUPPORTED_GRAFT
 var matcher;                         // state of the array match in progress (see the matcher)
 var special;                         // a macro or date has been created during this attempt
+var dateOut;                         // apply option outputDate: how dates are exported
 var currentDir;                      // the directive being executed, for error reports
 var refMeta;                         // SPLIT element metadata of the last value, when it was a direct reference
 
@@ -2241,9 +2242,11 @@ function round(expr) {
  * Dates
  *
  * A DateV holds n fields (3 = date, 6 = datetime, 7 = timestamp) in p:
- * year, month, day, hour, minute, second, tz_offset in minutes.
+ * year, month, day, hour, minute, second, tz_offset in minutes.  The eighth
+ * name is not stored: unix_seconds is computed from a timestamp when read,
+ * and is an alternative way to give CASTDATE an instant.
  */
-var dateFields= ["year", "month", "day", "hour", "minute", "second", "tz_offset"];
+var dateFields= ["year", "month", "day", "hour", "minute", "second", "tz_offset", "unix_seconds"];
 var datePattern= /^(\d{4,})(-?)(\d\d)(-?)(\d\d)(?:[T ](\d\d)(:?)(\d\d)(:?)(\d\d)(?:[.,](\d+))?(?:(Z)|([+\-\u2212])(\d\d)(?::?(\d\d))?)?)?$/;
 
 function DateV(parts, count) {
@@ -2267,6 +2270,34 @@ function dayNumber(year, month, day) {
       + Math.floor((153 * (month + (month > 2? -3 : 9)) + 2) / 5) + day - 1;
 }
 
+/* Minutes from the Unix epoch to the start of a timestamp's minute. */
+function epochMinutes(parts) {
+   // 719468 is dayNumber(1970, 1, 1)
+   return (dayNumber(parts[0], parts[1], parts[2]) - 719468) * 1440 + parts[3] * 60 + parts[4] - parts[6];
+}
+
+/* Decimal places left to a number of this size within 15 significant digits. */
+function places(value) {
+   return Math.max(0, 15 - sizeOf(String(Math.abs(value))));
+}
+
+/* A timestamp from seconds since the Unix epoch, shown at the given offset.
+ * The count is first rounded to 15 significant digits, and the seconds field
+ * to the decimal places that leaves, so that 1700000005.1 gives 5.1 and not
+ * the binary residue of the subtraction.  The host Date does the calendar
+ * arithmetic on whole seconds; anything it cannot represent, and any year
+ * makeDate refuses, fails there.
+ */
+function unixDate(seconds, offset, literal) {
+   var whole, date;
+   if (!isNum(seconds)) fault(E_DATE, literal);
+   seconds= +seconds.toPrecision(15);
+   whole= Math.floor(seconds);
+   date= new Date((whole + offset * 60) * 1000);
+   return makeDate([date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(),
+      +(date.getUTCSeconds() + seconds - whole).toFixed(places(whole)), offset], 7, literal);
+}
+
 /* Validate fields and build the value; literal decides the error code. */
 function makeDate(parts, count, literal) {
    var i;
@@ -2279,16 +2310,10 @@ function makeDate(parts, count, literal) {
 }
 
 function castDate(value) {
-   var type= typeOf(value), literal= lastLit, found, parts, count= 3, i, keyList;
+   var type= typeOf(value), literal= lastLit, found, parts, count= 3, i, keyList, calendar;
    if (value instanceof DateV) return value;
-   if (type == T_DATE) {
-      // a host Date is a timestamp in UTC
-      found= Date.prototype.getTime.call(value);
-      if (!isFinite(found)) fail(RUNTIME, E_DATE);
-      value= new Date(found);
-      return new DateV([value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate(), value.getUTCHours(), value.getUTCMinutes(),
-         value.getUTCSeconds() + value.getUTCMilliseconds() / 1000, 0], 7);
-   }
+   // a host Date is a timestamp in UTC
+   if (type == T_DATE) return unixDate(Date.prototype.getTime.call(value) / 1000, 0, literal);
    if (type == T_STR) {
       use(sizeOf(value));
       found= datePattern.exec(value);
@@ -2311,12 +2336,17 @@ function castDate(value) {
       keyList= keys(value);
       parts= [undefined, 1, 1, 0, 0, 0, 0];
       for (found= 0; found < sizeOf(keyList); found++) {
-         for (i= 7; i-- && dateFields[i] != keyList[found];);
+         for (i= 8; i-- && dateFields[i] != keyList[found];);
          if (i < 0) fault(E_OPTION, literal);
          parts[i]= get(value, keyList[found]);
          if (i > 5) count= 7;
-         else if (i > 2 && count < 6) count= 6;
+         else {
+            calendar= 1;
+            if (i > 2 && count < 6) count= 6;
+         }
       }
+      // unix_seconds stands alone, apart from tz_offset
+      if (sizeOf(parts) > 7) return calendar? fault(E_OPTION, literal) : unixDate(parts[7], parts[6], literal);
       return makeDate(parts, count, literal);
    }
    fault(E_DATE, literal);
@@ -2351,13 +2381,37 @@ function dateStr(value) {
    return result;
 }
 
+/* The form a date takes when it is written into the data.  A host Date is
+ * copied.  A DateV becomes its CASTSTR string unless the caller of apply()
+ * asked otherwise with outputDate: true turns timestamps into host Dates
+ * (the offset and digits beyond milliseconds are lost, and a leap second
+ * runs into the next minute); a function receives the kind, the string and
+ * the fields, and whatever it returns is stored as it is.
+ */
 function exportDate(value) {
-   return value instanceof DateV? dateStr(value) : new Date(Date.prototype.getTime.call(value));
+   var parts, count, i, info;
+   if (!(value instanceof DateV)) return new Date(Date.prototype.getTime.call(value));
+   parts= value.p;
+   count= value.n;
+   if (typeof dateOut == "function") {
+      info= {type: count > 6? "timestamp" : count > 3? "datetime" : "date", string: dateStr(value)};
+      for (i= 0; i < count; i++) info[dateFields[i]]= parts[i];
+      if (count > 6) info[dateFields[7]]= dateField(value, dateFields[7]);
+      // undefined would mean "delete" to the caller of copy
+      return (info= dateOut(info)) === undefined? fail(RUNTIME, E_DATE) : info;
+   }
+   if (!dateOut || count < 7) return dateStr(value);
+   info= new Date(epochMinutes(parts) * 60000 + Math.round(parts[5] * 1000));
+   return isFinite(info.getTime())? info : fail(RUNTIME, E_DATE);
 }
 
 function dateField(value, key) {
    var i;
    if (!(value instanceof DateV)) value= castDate(value);
+   // within a leap second, unix_seconds is the start of the next minute; the
+   // sum is rounded like unixDate's, as it cancels digits before the epoch
+   if (key == dateFields[7])
+      return value.n > 6? +((i= epochMinutes(value.p) * 60) + Math.min(value.p[5], 60)).toFixed(places(i)) : undefined;
    for (i= value.n; i-- && dateFields[i] != key;);
    return i < 0? undefined : value.p[i];
 }
@@ -2374,8 +2428,8 @@ function dateCmp(left, right, eq) {
    partsB= right.p;
    if (left.n > 6) {
       // compare instants: whole minutes first, then seconds
-      minutesA= (dayNumber(partsA[0], partsA[1], partsA[2]) * 24 + partsA[3]) * 60 + partsA[4] - partsA[6];
-      minutesB= (dayNumber(partsB[0], partsB[1], partsB[2]) * 24 + partsB[3]) * 60 + partsB[4] - partsB[6];
+      minutesA= epochMinutes(partsA);
+      minutesB= epochMinutes(partsB);
       return minutesA != minutesB? minutesA - minutesB : partsA[5] - partsB[5];
    }
    for (i= 0; i < left.n; i++) if (partsA[i] != partsB[i]) return partsA[i] - partsB[i];
@@ -3094,6 +3148,7 @@ JGraft.prototype.apply= function(input, options) {
    ops= mem= objects= depth= depthPeak= 0;
    opsMax= limits.ops; memMax= limits.mem; objectsMax= limits.new_obj; depthMax= limits.depth;
    forbidProto= this.forbidProto;
+   dateOut= options && options.outputDate;
    logs= this.logs= [];
    root= nodeNs= new Ns(input, K_NODE);
    nodePath= capBase= tempOver= null;

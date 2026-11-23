@@ -25,6 +25,7 @@ var graft= new JGraft(
 );
 var output= graft.apply(input);
 var independentOutput= graft.apply(input, {clone: true});
+var withDates= graft.apply(input, {outputDate: true});
 ```
 
 The graft is used as given, not copied: do not modify it while the instance is
@@ -40,6 +41,28 @@ aliases another part of any tree. MOVE relocates a value without copying it.
 Because untouched subtrees are shared, a caller that later mutates the result
 can affect the input; pass `{clone: true}` to receive a result that shares
 nothing with the input.
+
+### Dates in the result
+
+By default a date made by CASTDATE is written into the data as a string. The
+`outputDate` option of `apply` changes that:
+
+  * `{outputDate: true}` writes timestamps as JavaScript `Date` objects. Dates
+    and datetimes, which name no instant, remain strings. A `Date` cannot hold
+    the time zone offset, digits beyond milliseconds or a leap second: the
+    offset is dropped, the time is rounded to the millisecond, and a second of
+    60 becomes the first second of the next minute. A timestamp outside the
+    range of `Date` fails with `RUNTIME_ERROR`.
+  * `{outputDate: function(d) {...}}` calls the function for every date
+    written, and stores what it returns. `d.type` is `"date"`, `"datetime"` or
+    `"timestamp"`, `d.string` is the default string form, and `d.year`,
+    `d.month`, `d.day`, then `d.hour`, `d.minute`, `d.second`, then
+    `d.tz_offset` (minutes) and `d.unix_seconds` are present as the type has
+    them. Return a new value each time; returning `undefined` fails with `RUNTIME_ERROR`.
+
+The conversion happens when the graft writes the value, not at the end, so a
+graft that reads the value back from the data sees the converted form. A
+`Date` already present in the input is never passed to the function.
 
 ### Resource limits
 
@@ -98,8 +121,13 @@ snapshot taken when the record was made. A `"fail"` record is added before
   * **Dates.** CASTDATE produces a private date, datetime or timestamp value
     that keeps its kind, time zone offset and leap second while it stays in
     CONST, STASH or TEMP. When such a value is written into the data it becomes
-    a string in the format CASTSTR gives. A JavaScript `Date` found in the
-    input is treated as a UTC timestamp and is copied as a `Date`.
+    a string in the format CASTSTR gives, unless `outputDate` says otherwise
+    (below). A JavaScript `Date` found in the input is treated as a UTC
+    timestamp and is copied as a `Date`. Years before 1583 are rejected;
+    there is no upper limit on calendar years, but `unix_seconds` conversion
+    is limited to the range of a JavaScript `Date` (about 275,000 years
+    either side of 1970). A `unix_seconds` count is rounded to 15 significant
+    digits, so `1700000005.1` gives a `second` of `25.1` exactly.
   * **Macros** made by ACT, VAL, PAT and REG cannot be written into the data.
 
 ## The `__proto__` property
@@ -128,9 +156,9 @@ Run `prove` from the repository root. The suite is Perl TAP driving JavaScript
 and needs no npm packages. `TESTJS=node`, `TESTJS=phantomjs` or `TESTJS=all`
 selects the engine; the default is PhantomJS when installed, otherwise Node.
 
-`t/20-*.t` run the 3,363 conformance cases supplied by the specification
+`t/20-*.t` run the 3,408 conformance cases supplied by the specification
 (`jgraft-spec/conformance`, a Git submodule), using their `lazy` expectations.
-`t/30`–`t/32` add checks the fixtures cannot make: that the input is never
+`t/30`–`t/33` add checks the fixtures cannot make: the `outputDate` option, that the input is never
 modified, with a randomised editing test, and a randomised comparison of the
 array matcher against a brute-force oracle.
 

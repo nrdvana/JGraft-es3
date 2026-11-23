@@ -6,10 +6,10 @@ Agent-facing notes for the rewrite of `src/JGraft.js` against the current
 
 ## Status
 
-`src/JGraft.js` is a complete rewrite for spec `56593f6`. All 3,363 conformance
+`src/JGraft.js` is a complete rewrite for spec `b5b3e93`. All 3,408 conformance
 cases pass (`lazy` expectations) on PhantomJS 1.9.2, Node 0.10.48 and current
-Node, in both source and minified form. Minified size is 38,499 bytes (17,178
-gzipped), or 38,171 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
+Node, in both source and minified form. Minified size is 39,085 bytes (17,476
+gzipped), or 38,758 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
 after one size pass (it was 43,737 before). The previous implementation is in Git history
 (`src/JGraft.js` before the rewrite).
 
@@ -60,7 +60,7 @@ Sections of `src/JGraft.js`, in file order:
 
 ## What the fixtures require of lazy mode
 
-`jgraft-spec/conformance` has 3,363 leaf cases in 23 files
+`jgraft-spec/conformance` has 3,408 leaf cases in 23 files
 (`94-directive-ids.json` is the only one that uses numeric opcodes). Every `lazy`
 expectation is deterministic except three numeric-range cases in file 06 that
 allow `output` or `runtime_error`. Consequences:
@@ -449,7 +449,35 @@ gives the required `O(n + m)`.
   * Error codes are the five spec names. The old `INVALID_TARGET` and
     `INVALID_OPERAND` are gone.
 
-### Size notes
+### outputDate
+
+`apply(input, {outputDate: ...})` is held in the module variable `dateOut`
+and read only by `exportDate`, which `copy` calls for every date stored into
+the data (so also for `clone` and RAISE snapshots). `true` converts
+timestamps (n == 7) to host Dates; a function receives `{type, string,
+year.., unix_seconds}` and its result is stored unchecked, except that `undefined` fails.
+The feature cost 339 bytes minified. Tests: `t/33-output-date.t`.
+
+### unix_seconds
+
+Spec `b5b3e93`. `dateFields[7]` is the name; it is never stored in a DateV.
+
+  * Reading: `dateField` returns `epochMinutes(parts) * 60 + min(second, 60)`
+    for timestamps (the leap-second clamp), rounded with `toFixed(places(..))`
+    because the sum cancels digits before the epoch (-60 + 59.3).
+  * Constructing: `unixDate(seconds, offset, literal)` rounds the count with
+    `toPrecision(15)`, lets the host `Date` turn whole seconds into fields,
+    and rounds `second` to the decimal places 15 digits leave. The user
+    agreed this rule (decimal fractions must not show binary residue); the
+    spec wording for it was not yet in the submodule at `b5b3e93`, and the
+    fixtures there only use binary-exact fractions, so `t/33` covers it.
+  * A host Date now goes through `unixDate` too (ms / 1000).
+  * Range: `makeDate` still rejects years before 1583; `Date` bounds
+    `unix_seconds` at about +-275,760 years. Both fail through `fault`, which
+    the range fixtures accept (they list an output and an error).
+  * `epochMinutes` is shared by `dateCmp`, `exportDate` and `dateField`.
+  * Cost: 247 bytes minified.
+
 
 Done in the first pass (bytes saved, minified):
 
@@ -570,6 +598,7 @@ where the fixtures require it.
 | `t/30-ownership.t` | Hand-written copy-on-write cases; the input must not change |
 | `t/31-ownership-fuzz.t` | Random COPY/MOVE/SPLICE grafts, grown one accepted action at a time; input unchanged, and shared result equals `{clone: true}` result |
 | `t/32-matcher-fuzz.t` | Random sequence patterns against a brute-force oracle that enumerates every complete match and applies the resolution rules literally |
+| `t/33-output-date.t` | The `outputDate` option of `apply`: default strings, `true` for timestamps as Dates, a callback, and failure cases; `unix_seconds` with decimal fractions and host Dates |
 
 The harness (`t/lib/TestJGraft.js`) reads `lazy` from spec fixtures and maps it
 onto its older internal shape (`output`, `errors`, `logs`); inline suites in
@@ -606,7 +635,7 @@ partial output.
     Minified output must be run through the test suite on all three engines.
   * `tools/switchtree.js` is an optional build step that rewrites the four
     opcode switches as binary searches of comparisons before minifying
-    (38,499 -> 38,171 bytes, gzip 17,178 -> 17,144):
+    (39,085 -> 38,758 bytes, gzip 17,476 -> 17,420):
 
         node tools/switchtree.js src/JGraft.js > /tmp/JGraft.pre.js
         terser /tmp/JGraft.pre.js --ecma 5 --ie8 --compress passes=3 --mangle --format ascii_only=true --output /tmp/JGraft.min.js
