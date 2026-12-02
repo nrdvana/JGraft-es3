@@ -8,9 +8,9 @@ Agent-facing notes for the rewrite of `src/JGraft.js` against the current
 
 `src/JGraft.js` is a complete rewrite, current to spec `b874c1a`. All 3,520 conformance
 cases pass (`lazy` expectations) on PhantomJS 1.9.2, Node 0.10.48 and current
-Node, in both source and minified form. Minified size is 38,605 bytes (17,462
-gzipped), or 38,269 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
-after one size pass (it was 43,737 before). The previous implementation is in Git history
+Node, in both source and minified form. Minified size is 37,843 bytes (17,354
+gzipped), or 37,477 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
+after two size passes (it was 43,737 before the first). The previous implementation is in Git history
 (`src/JGraft.js` before the rewrite).
 
 Standing decisions:
@@ -250,6 +250,10 @@ per action for TEMP. Rules:
     tree. The same walk exports dates and rejects macros when the target is
     the input tree; for STASH/TEMP it keeps both. This replaces any attempt to
     track whether an expression result is fresh.
+  * Ownership records are keyed by real index. `real(ns, keys)` replaces the
+    array aliases in a write path (negative index, `false`) before any record
+    is looked up; it stops at a missing container or a slot pending deletion,
+    where `put` will create a new, empty container.
   * MOVE does not clone. It detaches the value together with its `own` node
     and attaches both at the destination, in whichever namespace that is.
   * When an array's layout changes (MOVE rebuild, SPLICE), the per-index
@@ -636,6 +640,56 @@ Done in the first pass (bytes saved, minified):
     The name check `/^[A-Z]/` stays so a numeric string cannot select an
     opcode key.
 
+Done in the second pass (38,830 -> 38,086; bytes saved, minified):
+
+  * `"" + x` for `String(x)` on primitives, `floor`/`abs` aliases, and a
+    `PROTO` constant for the eleven `"__proto__"` literals: 214.
+  * `target` asks `nsOf` once (it already answers NODE); `selector` and `chk`
+    reuse `isInt`; `castDate` is called without an `instanceof DateV` guard,
+    since it returns a DateV unchanged; `check` has one `charAt`: 161.
+  * `exec` has one exit: a reference or VAL macro leaves `refPath`/`refMeta`
+    through two locals. `put` attaches a created or cloned container in one
+    place: 59.
+  * `codes()` for the three "string to code points" loops, `newMatcher()` for
+    the two matcher literals, `seat(pos)` for the three places that make a
+    subject element the current node: 138.
+  * `splitSpec` returns the option list itself (slots in `splitOpts` order,
+    `[8]` = literal) instead of an object with named fields: 99.
+  * `error.limits= shallow(limits)`, a regex for the class test in `chk`,
+    arithmetic for the 30-day months: about 70.
+
+Evaluated operands (38,086 -> 37,843): the idea that handlers should receive
+evaluated arguments, in the form that pays.
+
+  * `execMore` evaluates the operands a group of directives takes the same
+    way before its switch: the single operand of the casts and PROPS/PROPV,
+    and the two numbers of SUB..LOG (with whether the first was literal, and
+    LOG's check of its base kept between the two evaluations): 87.
+  * `operand(expr, i, class)` already is "argument i, else the current node",
+    so it replaces `arrayArg` and three `length > 2? av(..) : operand(..)`
+    forms: 94.
+  * MAP and FILTER share one case: 62 (gzip +10).
+
+A general layer (evaluate every argument by its table class into an array
+before dispatch) was designed but not built, because it cannot beat the
+above: only about twenty of the forty `av`/`operand` sites are eager, an
+`args[1]` is longer than a local, and the layer would need per-argument
+"was literal" flags plus exceptions for the directives that are lazy
+(AND/OR/CASE/MAP..), that default a different operand to the current node
+(LESS the first, POW/LOG the second), or that check one operand before
+evaluating the next (CONCAT, LOG). Those exceptions decide error codes, so
+they cannot be dropped.
+
+Measured and rejected: `push`, `sub`, `charAt` and `isA` as functions in place
+of `.push(x)`, `.substring`, `.charAt` and `instanceof` on the private
+constructors saved about 150 bytes (Terser does not inline them back), but
+put a call on hot paths; the user declined that trade.
+
+Measured and not done: a snapshot/restore helper for `nodeNs`/`nodePath`/
+`nodeVal` (about 5 bytes over ten sites); merging the three exits of
+`matchOp` (it would move where `currentDir` is restored relative to the
+match of an evaluated value, which changes `graftPath` in errors).
+
 Switch preprocessing (`tools/switchtree.js`, see Engines and build) saves 310
 bytes minified but only about 30 gzipped. Per switch: matchOp 57, exec 127,
 execMore 105, act 20. It is less than the case/break byte count suggests
@@ -669,8 +723,6 @@ calls: `meta` and `entry` were both caught that way.
 
 Ideas not yet tried, largest expected gain first:
 
-  * The dispatcher's per-argument classes are repeated in handlers as the
-    class letter passed to `av`; handlers could take evaluated arguments.
   * `execMore`, `matchOp` and `act` are long `switch` statements; the old
     code measured range-based decision trees as slightly smaller.
   * `dateStr`/`pad`/`zeros` and `numStr` could share more with `dec`.
@@ -747,23 +799,16 @@ onto its older internal shape (`output`, `errors`, `logs`); inline suites in
 when `forbidProto` is on, and for the suite named for `__proto__` it then also
 accepts `UNSUPPORTED_GRAFT`, as the fixture README permits.
 
-Known failure: a long run of the `t/31` generator (39 seeds x 200 rounds)
-finds grafts made only of MOVE and COPY that modify the caller's input. They
-reproduce on the commit before the SLICE/SPLICE change (`0ce548b`) and are not
-fixed. Minimal forms, against the `mk()` tree of `t/31`:
-
-    [MOVE, [NODE,"h"], [NODE,"h",0,"n1"], [NODE,"h",-1], [NODE,"a","b"]],
-    [MOVE, [NODE,"a","b","n1",2], [NODE,"a","e"]]
-      -> input.h loses its last element
-
-    [MOVE, [NODE,"h"], [TEMP,"s","a"], [NODE,"c","a","b","c"], [NODE,"h",false]],
-    [MOVE, [NODE,"h",-1], [NODE,"a"]],
-    [COPY, [NODE], [NODE,"a","x"]]
-      -> input.c.a.b.c.x is replaced
-
-Both move a shared subtree to a place reached through an array that the same
-MOVE vivified or appended to, and a later action then writes through it as if
-it were owned. The three short seeds in the suite do not reach them.
+Fixed: a long run of the `t/31` generator (39 seeds x 200 rounds) used to find
+grafts made only of MOVE and COPY that modified the caller's input. The cause
+was that ownership records are keyed by real array index while `ownAt` and
+`explicit` were given the selectors as written, so an alias (`-1`, `false`)
+missed the record of a shared element and fell through to the container's
+default answer, "owned". `real(ns, keys)` now resolves the aliases of every
+path to be written, in `target()` and in the SPLICE branch of `slice`, which
+builds its own selector list. Anything else that consults `ownAt`/`explicit`
+or calls `put` with selectors taken from a graft must go through it too.
+`t/30` has the minimal cases; 60 seeds x 200 rounds of `t/31` run clean.
 
 Both fuzzers found or guard real defects: `t/31` reproduces two ownership
 bugs fixed during the rewrite (a vivified path under an owned container
@@ -794,7 +839,7 @@ partial output.
     Minified output must be run through the test suite on all three engines.
   * `tools/switchtree.js` is an optional build step that rewrites the four
     opcode switches as binary searches of comparisons before minifying
-    (38,605 -> 38,269 bytes, gzip 17,462 -> 17,420):
+    (37,843 -> 37,477 bytes, gzip 17,354 -> 17,313):
 
         node tools/switchtree.js src/JGraft.js > /tmp/JGraft.pre.js
         terser /tmp/JGraft.pre.js --ecma 5 --ie8 --compress passes=3 --mangle --format ascii_only=true --output /tmp/JGraft.min.js

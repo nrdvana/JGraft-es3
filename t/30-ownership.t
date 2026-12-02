@@ -119,6 +119,29 @@ TAP(function(t) {
       t.is(JSON.stringify(g.logs), '[{"level":"info","message":"note","data":{"x":1}}]', 'logged data keeps its value');
    })();
 
+   // Ownership records are keyed by real index, so a selector written as an
+   // alias (negative index, false) must be resolved before they are consulted.
+   // Each of these moved a shared subtree and then wrote into it as if owned.
+   run('a shared value moved out of an array by negative index stays shared', {c: {deep: {x: 0}}},
+      [['MOVE', ['NODE', 'c', 'deep'], ['NODE', 'n', false]], ['MOVE', ['NODE', 'n', -1], ['NODE', 'a']],
+         ['COPY', 1, ['NODE', 'a', 'x']]],
+      {c: {}, n: [], a: {x: 1}});
+
+   run('the same, in the stash', {c: {deep: {x: 0}}},
+      [['MOVE', ['NODE', 'c', 'deep'], ['STASH', 'n', false]], ['MOVE', ['STASH', 'n', -1], ['STASH', 'q']],
+         ['COPY', 1, ['STASH', 'q', 'x']], ['COPY', ['STASH', 'q'], 'a']],
+      {c: {}, a: {x: 1}});
+
+   run('a shared value moved below an owned array element named by negative index', {c: {deep: {x: 0}}},
+      [['COPY', [[{}]], 'n'], ['MOVE', ['NODE', 'c', 'deep'], ['NODE', 'n', -1, 'k']],
+         ['COPY', 1, ['NODE', 'n', 0, 'k', 'x']]],
+      {c: {}, n: [{k: {x: 1}}]});
+
+   run('a shared array moved under itself, then out by negative index', {h: [1, [2, 3], {a: 4}], a: {}},
+      [['MOVE', ['NODE', 'h'], ['NODE', 'h', 0, 'n1'], ['NODE', 'h', -1], ['NODE', 'a', 'b']],
+         ['MOVE', ['NODE', 'a', 'b', 'n1', 2], ['NODE', 'a', 'e']]],
+      {a: {b: {n1: [1, [2, 3]]}, e: {a: 4}}, h: []});
+
    // Array metadata must never be visible in results.
    (function() {
       var out= new JGraft(['JGRAFT', {v: 1},

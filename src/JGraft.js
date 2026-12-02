@@ -7,7 +7,10 @@
 var hasOwn= Object.prototype.hasOwnProperty,
    objectTag= Object.prototype.toString,
    defineProperty= Object.defineProperty,
-   getDescriptor= Object.getOwnPropertyDescriptor;
+   getDescriptor= Object.getOwnPropertyDescriptor,
+   floor= Math.floor,
+   abs= Math.abs,
+   PROTO= "__proto__";
 
 /* Error codes, as indexes into codeNames.  A Failure is the only thing the
  * library throws internally; apply() converts it to an Error at the boundary.
@@ -19,7 +22,7 @@ var codeNames= ["NO_MATCH", "RUNTIME_ERROR", "INVALID_GRAFT", "UNSUPPORTED_GRAFT
  * category is enough, and each distinct string costs its length only once.
  */
 var E_FAIL= "FAIL",
-   E_PROTO= "__proto__ is not supported here",
+   E_PROTO= PROTO + " is not supported here",
    E_ARGS= "wrong number of arguments",
    E_OPTION= "invalid option",
    E_CAPTURE= "duplicate capture name",
@@ -147,12 +150,12 @@ function escaped(value) {
 }
 
 function isInt(value) {
-   return isNum(value) && isFinite(value) && Math.floor(value) == value;
+   return isNum(value) && isFinite(value) && floor(value) == value;
 }
 
 /* Own-property access that never trusts the prototype chain. */
 function owns(object, key) {
-   if (key === "__proto__") {
+   if (key === PROTO) {
       if (forbidProto) fail(UNSUPPORTED, E_PROTO);
       return getDescriptor? !!getDescriptor(object, key) : false;
    }
@@ -160,11 +163,11 @@ function owns(object, key) {
 }
 
 function get(object, key) {
-   return !owns(object, key)? undefined : key === "__proto__"? getDescriptor(object, key).value : object[key];
+   return !owns(object, key)? undefined : key === PROTO? getDescriptor(object, key).value : object[key];
 }
 
 function set(object, key, value) {
-   if (key === "__proto__") {
+   if (key === PROTO) {
       if (forbidProto || !defineProperty) fail(UNSUPPORTED, E_PROTO);
       // some engines ignore a redefinition, so remove an existing property first
       if (getDescriptor(object, key)) delete object[key];
@@ -349,7 +352,7 @@ function explicit(ns, keyList) {
       if (node === true) node= field == "o"? (holder.o= {a: true, c: {}}) : (holder.c[field]= {a: true, c: {}});
       if (!node || i == sizeOf(keyList)) return;
       holder= node;
-      field= "$" + (i || !ns.k || !isNum(keyList[0])? keyList[i] : String(keyList[i]));
+      field= "$" + (i || !ns.k || !isNum(keyList[0])? keyList[i] : ("" + keyList[i]));
       if (!hasOwn.call(holder.c, field)) {
          if (!holder.a) return;
          holder.c[field]= true;
@@ -364,7 +367,7 @@ function explicit(ns, keyList) {
  */
 var putArray, putAppended, putRevived;
 function put(ns, keyList, value, own, mode) {
-   var count= sizeOf(keyList), i, holder= ns, holderKey= "v", current= ns.v, currentOwn= ns.o, parentOwn, parentKey, key, type;
+   var count= sizeOf(keyList), i, holder= ns, holderKey= "v", current= ns.v, currentOwn= ns.o, parentOwn, parentKey, key, type, fresh;
    use(count + 1);
    putArray= 0;
    if (!count) {
@@ -377,7 +380,7 @@ function put(ns, keyList, value, own, mode) {
    currentOwn= ns.o;
    for (i= 0; i < count; i++) {
       key= keyList[i];
-      if (!i && ns.k && isNum(key)) key= String(key);
+      if (!i && ns.k && isNum(key)) key= ("" + key);
       if (current === undefined || (holder !== ns && gone(holder, holderKey))) {
          // auto-vivify; a slot pending deletion counts as empty and is revived
          if (holder !== ns) revive(holder, holderKey);
@@ -385,27 +388,20 @@ function put(ns, keyList, value, own, mode) {
          current= isStr(key)? {} : [];
          // a new container is wholly ours unless a shared value is going inside it
          currentOwn= own === true || {a: true, c: {}};
-         if (holder === ns) {
-            ns.v= current;
-            ns.o= currentOwn;
-         }
-         else {
-            set(holder, holderKey, current);
-            if (parentOwn) parentOwn.c[parentKey]= currentOwn;
-         }
+         fresh= 1;
       }
       else if (!(typeOf(current) & (T_ARR | T_OBJ))) fail(RUNTIME, E_PATH);
       else if (!currentOwn) {
          current= shallow(current);
          currentOwn= {a: false, c: {}};
-         if (holder === ns) {
-            ns.v= current;
-            ns.o= currentOwn;
-         }
-         else {
-            set(holder, holderKey, current);
-            parentOwn.c[parentKey]= currentOwn;
-         }
+         fresh= 1;
+      }
+      if (fresh) {
+         // attach the new container; the root of a namespace is its "v"
+         set(holder, holderKey, current);
+         if (holder === ns) ns.o= currentOwn;
+         else if (parentOwn) parentOwn.c[parentKey]= currentOwn;
+         fresh= 0;
       }
       type= typeOf(current);
       if (i == count - 1 && mode) {
@@ -568,7 +564,7 @@ function chk(source, argClass, seqOk) {
    else if (argClass == "l" || argClass == "_") {
       if (!(type == T_STR || isInt(source) || (argClass == "_" && source === null))) fail(INVALID, E_SELECTOR);
    }
-   else if (isDirective && (argClass == "m" || argClass == "q" || argClass == "r" || argClass == "p")) {
+   else if (isDirective && /[mqrp]/.test(argClass)) {
       opcode= entry(source, expressions).i;
       if (argClass == "m" && opcode > X_WITH && opcode < X_CAPTURE) fail(INVALID, E_CONTEXT);
       if (argClass == "p" && (opcode > X_NODE || opcode == X_EX)) fail(INVALID, E_CONTEXT);
@@ -578,7 +574,7 @@ function chk(source, argClass, seqOk) {
       if (!(type == T_STR || (isInt(source) && source >= 0))) fail(INVALID, E_CONTEXT);
    }
    else if (argClass == "p" || (argClass == "k" && type != T_ARR)) {
-      if (!(type == T_STR || source === false || (type == T_NUM && isFinite(source) && isInt(source * 2)))) fail(INVALID, E_SELECTOR);
+      if (!(type == T_STR || source === false || (type == T_NUM && isInt(source * 2)))) fail(INVALID, E_SELECTOR);
    }
    else {
       if (!(pre(source) & masks[argClass])) fail(INVALID, E_TYPE);
@@ -592,8 +588,8 @@ function check(expr, def, seqOk) {
    if (argCount < def.n || (shape == "&"? (argCount - classCount) % 2 : shape != "%" && shape != "*" && argCount > +shape))
       fail(INVALID, E_ARGS);
    for (i= 0; i < argCount; i++)
-      chk(expr[i + 1], shape == "&"? classes.charAt(i < classCount - 2? i : classCount - 2 + (i - classCount + 2) % 2)
-         : shape == "%"? classes.charAt(i == argCount - 1 && argCount % 2? 2 : i % 2) : classes.charAt(i < classCount? i : classCount - 1), seqOk);
+      chk(expr[i + 1], classes.charAt(shape == "&"? (i < classCount - 2? i : classCount - 2 + (i - classCount + 2) % 2)
+         : shape == "%"? (i == argCount - 1 && argCount % 2? 2 : i % 2) : i < classCount? i : classCount - 1), seqOk);
 }
 
 /* Evaluate argument i in value context and check the result against a class.
@@ -660,8 +656,7 @@ function selector(source, keyList, half) {
    var literal= known(source) & T_SCALAR, value= val(source), i, list= isArr(value)? value : [value];
    for (i= 0; i < sizeOf(list); i++) {
       value= list[i];
-      if (!(isStr(value) || value === false || (isNum(value) && isFinite(value)
-            && (Math.floor(value) == value || (half && Math.floor(value * 2) == value * 2)))))
+      if (!(isStr(value) || value === false || isInt(value) || (half && isNum(value) && isInt(value * 2))))
          fault(E_SELECTOR, literal);
       keyList.push(value);
    }
@@ -693,7 +688,7 @@ function readPath(path) {
    if (sizeOf(keyList) && isNum(keyList[0])) {
       if (!isInt(keyList[0])) return;
       keyList= keyList.slice(0);
-      keyList[0]= String(keyList[0]);
+      keyList[0]= ("" + keyList[0]);
    }
    if (path.i == X_TEMP) {
       if (!sizeOf(keyList)) fail(RUNTIME, E_ROOT);
@@ -719,9 +714,34 @@ function fetch(path) {
  * nowhere but the root is only known from inside the reference: RUNTIME_ERROR.
  */
 function target(path) {
+   var ns;
    if (path.i == X_CAP || path.i == X_CONST) fail(INVALID, E_ROOT);
    if (path.i != X_NODE && !sizeOf(path.k)) fail(RUNTIME, E_ROOT);
-   return path.i == X_NODE? {n: nodeNs, k: cellKeys(nodePath).concat(path.k)} : {n: nsOf(path.i), k: path.k};
+   ns= nsOf(path.i);
+   return {n: ns, k: real(ns, path.i == X_NODE? cellKeys(nodePath).concat(path.k) : path.k)};
+}
+
+/* Copy of the selectors of a path to be written, with the array aliases
+ * (negative index, false) replaced by the index they mean now.  Ownership
+ * records are keyed by real index, so every lookup in them needs this.  It
+ * stops where the path stops existing, or enters a slot pending deletion:
+ * put() creates what lies beyond, and a new array is empty.
+ */
+function real(ns, keyList) {
+   var value= ns.v, i, key;
+   keyList= keyList.slice(0);
+   use(sizeOf(keyList));
+   for (i= 0; i < sizeOf(keyList) && value !== undefined; i++) {
+      key= keyList[i];
+      if (key === false && isArr(value)) {
+         keyList[i]= sizeOf(value);
+         break;
+      }
+      value= step(value, !i && ns.k && isNum(key)? ("" + key) : key);
+      // out of range leaves the alias alone, for put() to refuse
+      if (stepArray && (value !== undefined || stepGone)) keyList[i]= stepKey;
+   }
+   return keyList;
 }
 
 /* Refresh the cached value of the current node after the tree changed. */
@@ -887,7 +907,7 @@ function matchOp(expr) {
       }
       break;
    case X_BOOL:
-      result= typeof value == "boolean";
+      result= value === !!value;
       break;
    case X_DATE:
       result= isDate(value);
@@ -918,7 +938,7 @@ function bind(expr, index) {
          nodePath= null;
          nodeVal= value;
       }
-      else tempOver= {k: String(expr[index]), v: value, u: tempOver};
+      else tempOver= {k: ("" + expr[index]), v: value, u: tempOver};
    }
 }
 
@@ -1180,7 +1200,7 @@ function prep(spec, tracked) {
          check(spec, def, 1);
          node.t= N_WITH;
          node.e= spec;
-         for (i= 2; i < length; i+= 2) tempOver= {k: String(spec[i]), v: held(spec[i + 1]), u: tempOver};
+         for (i= 2; i < length; i+= 2) tempOver= {k: ("" + spec[i]), v: held(spec[i + 1]), u: tempOver};
          node.k= [prep(spec[1], tracked)];
          tempOver= savedOver;
       }
@@ -1260,10 +1280,8 @@ function prep(spec, tracked) {
       if (rxMode && opcode == 99) {
          // literal in regex context
          if (type == T_STR) {
-            config= chars(spec);
-            for (i= 0; i < sizeOf(config); i++) config[i]= codeOf(config[i]);
+            node.x= config= codes(spec);
             node.w= sizeOf(config);
-            node.x= config;
             node.lit= 1;
          }
          else if (isInt(spec) && spec >= 0) {
@@ -1282,6 +1300,12 @@ function prep(spec, tracked) {
 
 /* --- reachability --- */
 
+/* Make element pos of the subject the current node. */
+function seat(pos) {
+   nodePath= {u: matcher.c, k: pos};
+   nodeVal= matcher.a[pos];
+}
+
 /* Test a leaf at position pos with the element as the current node.  Returns
  * the number of elements consumed, or -1.
  */
@@ -1293,8 +1317,7 @@ function leafTest(leaf, pos) {
       return sizeOf(codeList);
    }
    if (matcher.g && gone(subject, pos)) fail(RUNTIME, E_PATH);
-   nodePath= {u: matcher.c, k: pos};
-   nodeVal= subject[pos];
+   seat(pos);
    isMode= leaf.is;
    if (leaf.w === undefined) {
       // a computed value in regex context: a code point or a literal string
@@ -1414,8 +1437,7 @@ function fold(node, starts, ends, keep) {
  */
 function inWith(node, start, fn, arg1, arg2, arg3) {
    var savedOver= tempOver, savedMemo= matcher.m, savedOnce= matcher.o, savedPath= nodePath, savedVal= nodeVal, result;
-   nodePath= {u: matcher.c, k: start};
-   nodeVal= matcher.a[start];
+   seat(start);
    result= attempt(function() {
       bind(node.e, 2);
       return 1;
@@ -1436,8 +1458,7 @@ function inWith(node, start, fn, arg1, arg2, arg3) {
 /* Evaluate computed REP bounds with the element at start as the current node. */
 function boundsAt(node, start) {
    var savedPath= nodePath, savedVal= nodeVal, result;
-   nodePath= {u: matcher.c, k: start};
-   nodeVal= matcher.a[start];
+   seat(start);
    result= repBounds(node.e, 0);
    nodePath= savedPath; nodeVal= savedVal;
    return result;
@@ -1596,7 +1617,7 @@ function resolve(root, ends, first, mid) {
       for (j= 0; j < sizeOf(records); j+= 2) {
          endSet= records[j + 1];
          metricLo= metricHi= records[j];
-         if (!kind) metricLo= metricHi= Math.abs(metricLo - node.near);
+         if (!kind) metricLo= metricHi= abs(metricLo - node.near);
          else if (kind == 1) {
             metricLo= endSet[0] - records[j];
             metricHi= endSet[sizeOf(endSet) - 1] - records[j];
@@ -1629,6 +1650,12 @@ function resolve(root, ends, first, mid) {
    }
 }
 
+/* A matcher record for a subject at the current node. */
+function newMatcher(subject) {
+   use(4, 256, 4);
+   return {a: subject, n: sizeOf(subject), c: nodePath, m: {}, o: {}, i: 0, p: "", q: 0, K: [[], [], [], []], g: subject[META] && subject[META].d};
+}
+
 /* Compare the current array with plain data: every element in "is" mode,
  * a prefix in "has" mode.
  */
@@ -1657,13 +1684,9 @@ function arrayMatch(spec, value, kind, ofs) {
    var savedMatcher= matcher, savedRx= rxMode, root, rxRoot, ends, result, subject= value, i, length;
    if (kind == 1) return litArray(spec, value);
    enter();
-   if (kind == 3) {
-      subject= chars(value);
-      for (i= 0; i < sizeOf(subject); i++) subject[i]= codeOf(subject[i]);
-   }
+   if (kind == 3) subject= codes(value);
    length= sizeOf(subject);
-   use(4, 256, 4);
-   matcher= {a: subject, n: length, c: nodePath, m: {}, o: {}, i: 0, p: "", q: 0, K: [[], [], [], []], g: subject[META] && subject[META].d};
+   matcher= newMatcher(subject);
    rxMode= kind == 3;
    root= {t: N_SEQ};
    if (kind == 3) {
@@ -1703,13 +1726,6 @@ function each(array, own, fn) {
    nodeNs= savedNs; nodePath= savedPath; nodeVal= savedVal;
 }
 
-/* The array operand of an iteration function: argument i, or the current node. */
-function arrayArg(expr, index) {
-   var value= sizeOf(expr) > index? av(expr, index, "y") : nodeVal;
-   if (!isArr(value)) fail(RUNTIME, E_TYPE);
-   return value;
-}
-
 /* Optional operand i, defaulting to the current node, which must exist. */
 function operand(expr, index, argClass) {
    var value;
@@ -1721,7 +1737,7 @@ function operand(expr, index, argClass) {
 }
 
 function exec(expr) {
-   var savedDir= currentDir, def, opcode, length= sizeOf(expr), result, i, value, temp, savedOver, savedNs, savedPath, savedVal, keyList;
+   var savedDir= currentDir, def, opcode, length= sizeOf(expr), result, i, value, temp, savedOver, savedNs, savedPath, savedVal, meta= 0, path= 0;
    currentDir= expr;
    def= entry(expr, expressions);
    opcode= def.i;
@@ -1739,25 +1755,18 @@ function exec(expr) {
       if (temp.k == X_VAL) {
          // a value macro is transparent to refPath: whatever its body left there stands
          result= val(temp.b);
-         depth--;
-         currentDir= savedDir;
-         refMeta= 0;
-         return result;
+         path= refPath;
       }
-      result= !!tryMatch(temp.b, 0);
+      else result= !!tryMatch(temp.b, 0);
       break;
    case X_CAP:
    case X_TEMP:
    case X_STASH:
    case X_CONST:
    case X_NODE:
-      result= fetch(value= pathOf(expr, opcode));
-      temp= stepArray && getM(stepArray, stepKey);
-      depth--;
-      currentDir= savedDir;
-      refMeta= temp || 0;
-      refPath= value;
-      return result;
+      result= fetch(path= pathOf(expr, opcode));
+      meta= stepArray && getM(stepArray, stepKey) || 0;
+      break;
    case X_CAPTURE:
       result= tryMatch(expr[1], 1);
       break;
@@ -1800,33 +1809,26 @@ function exec(expr) {
       result= isArr(value)? sizeOf(value) : strLen(value);
       break;
    case X_MAP:
-      value= arrayArg(expr, 2);
-      use(sizeOf(value), sizeOf(value) * 8 + 32, 1);
-      result= [];
-      each(value, length < 3, function(i) {
-         result[i]= val(expr[1]);
-      });
-      if (value[META]) mapMeta(value, result);
-      break;
    case X_FILTER:
-      value= arrayArg(expr, 2);
+      value= operand(expr, 2, "y");
       use(sizeOf(value), sizeOf(value) * 8 + 32, 1);
       result= [];
       temp= [];
       each(value, length < 3, function(i) {
-         if (tryMatch(expr[1], 0)) {
+         if (opcode == X_MAP) result[i]= val(expr[1]);
+         else if (tryMatch(expr[1], 0)) {
             result.push(nodeVal);
             temp.push(i);
          }
       });
-      if (value[META]) pickMeta(value, result, temp);
+      if (value[META]) opcode == X_MAP? mapMeta(value, result) : pickMeta(value, result, temp);
       break;
    case X_REDUCE:
       result= val(expr[3]);
-      value= arrayArg(expr, 4);
+      value= operand(expr, 4, "y");
       savedOver= tempOver;
       each(value, length < 5, function() {
-         tempOver= {k: String(expr[2]), v: result, u: savedOver};
+         tempOver= {k: ("" + expr[2]), v: result, u: savedOver};
          result= val(expr[1]);
       });
       tempOver= savedOver;
@@ -1836,7 +1838,9 @@ function exec(expr) {
    }
    depth--;
    currentDir= savedDir;
-   refMeta= refPath= 0;
+   // only a reference leaves these for its caller
+   refMeta= meta;
+   refPath= path;
    return result;
 }
 
@@ -1991,6 +1995,7 @@ function slice(expr, write) {
       // deep copy; ns.k is 0 for the input tree, where dates are exported and macros refused.
       items.push(type != T_STR? copy(part, !ns.k) : isStr(part)? part : fail(RUNTIME, E_TYPE));
    }
+   if (write) keyList= real(ns, keyList);
    if (type == T_STR) {
       part= cut(value, 0, from) + items.join("") + cut(value, to, length);
       use(sizeOf(part) / 8 + 1, sizeOf(part) * 2);
@@ -2066,14 +2071,25 @@ function inChars(expr, value) {
 
 function execMore(expr, opcode, length) {
    var result, value, temp, i, type, keyList, left, right;
+   // Operands that a whole group of directives takes the same way are
+   // evaluated here, in argument order, and the handlers use the values.
+   // The casts and PROPS/PROPV: one operand, defaulting to the current node.
+   if (opcode < X_MKOBJ) value= operand(expr, 1, opcode > X_LENGTH && "o");
+   // SUB..LOG: two numbers, the second defaulting to the current node; temp
+   // says whether the first was literal.  LOG rejects its base before the
+   // other operand is evaluated.
+   if (opcode > X_MUL && opcode < X_ROUND) {
+      left= av(expr, 1, "n");
+      temp= lastLit;
+      if (opcode == X_LOG && (left <= 0 || left == 1)) fault(E_MATH);
+      right= operand(expr, 2, "n");
+   }
    switch (opcode) {
    case X_CASTBOOL:
-      value= operand(expr, 1);
       result= value === true || value === 1 || value === "true"? true : value === false || value === 0 || value === "false"? false
          : fault(E_TYPE);
       break;
    case X_CASTNUM:
-      value= operand(expr, 1);
       if (isStr(value)) {
          if (!numberSyntax.test(value)) fault(E_TYPE);
          use(sizeOf(value));
@@ -2083,17 +2099,15 @@ function execMore(expr, opcode, length) {
       else fault(E_TYPE);
       break;
    case X_CASTSTR:
-      value= operand(expr, 1);
       type= typeOf(value);
-      result= type == T_STR? value : type == T_BOOL? String(value) : type == T_NUM? numStr(value) : type == T_DATE? dateStr(value)
+      result= type == T_STR? value : type == T_BOOL? ("" + value) : type == T_NUM? numStr(value) : type == T_DATE? dateStr(value)
          : fault(E_TYPE);
       break;
    case X_CASTDATE:
-      result= castDate(operand(expr, 1));
+      result= castDate(value);
       break;
    case X_PROPS:
    case X_PROPV:
-      value= operand(expr, 1, "o");
       keyList= keys(value);
       use(sizeOf(keyList) * 4, sizeOf(keyList) * 24 + 32, sizeOf(keyList) + 1);
       keyList.sort(strCmp);
@@ -2140,7 +2154,7 @@ function execMore(expr, opcode, length) {
       result= split(expr);
       break;
    case X_JOIN:
-      result= join(splitSpec(expr[1]), sizeOf(expr) > 2? av(expr, 2, "y") : operand(expr, 2, "y"));
+      result= join(splitSpec(expr[1]), operand(expr, 2, "y"));
       break;
    case X_LESS:
    case X_LESSEQ:
@@ -2173,21 +2187,16 @@ function execMore(expr, opcode, length) {
       }
       break;
    case X_SUB:
-      result= fin(av(expr, 1, "n") - av(expr, 2, "n"));
+      result= fin(left - right);
       break;
    case X_DIV:
    case X_MOD:
-      left= av(expr, 1, "n");
-      right= av(expr, 2, "n");
       if (!right) fail(RUNTIME, E_MATH);
-      result= opcode == X_DIV? fin(left / right, left) : fin(left - right * Math.floor(left / right));
+      result= opcode == X_DIV? fin(left / right, left) : fin(left - right * floor(left / right));
       if (opcode == X_MOD && result && (result < 0) != (right < 0)) result+= right;
-      if (opcode == X_MOD && Math.abs(result) >= Math.abs(right)) result= 0;
+      if (opcode == X_MOD && abs(result) >= abs(right)) result= 0;
       break;
    case X_POW:
-      left= av(expr, 1, "n");
-      temp= lastLit;
-      right= length > 2? av(expr, 2, "n") : operand(expr, 9, "n");
       if (left < 0) fault(E_MATH, temp);
       if (!left && right < 0) fault(E_MATH, temp && lastLit);
       if (isInt(left) && isInt(right) && right >= 0) {
@@ -2201,9 +2210,6 @@ function execMore(expr, opcode, length) {
       result= fin(result, left);
       break;
    case X_LOG:
-      left= av(expr, 1, "n");
-      if (left <= 0 || left == 1) fault(E_MATH);
-      right= length > 2? av(expr, 2, "n") : operand(expr, 9, "n");
       if (right <= 0) fault(E_MATH);
       result= Math.log(right) / Math.log(left);
       temp= Math.round(result);
@@ -2244,13 +2250,13 @@ function dec(text) {
 function zeros(count) {
    var result= "", chunk= "0";
    use(count / 64 + 1, count * 2);
-   for (; count > 0; count= Math.floor(count / 2), chunk+= chunk) if (count % 2) result+= chunk;
+   for (; count > 0; count= floor(count / 2), chunk+= chunk) if (count % 2) result+= chunk;
    return result;
 }
 
 /* Digits of an integer-valued number without exponent notation. */
 function numStr(value) {
-   var text= String(value), parsed;
+   var text= ("" + value), parsed;
    if (!/e/.test(text) || !isInt(value)) return text;
    parsed= dec(text);
    return (parsed.n? "-" : "") + parsed.d + zeros(parsed.x);
@@ -2275,7 +2281,7 @@ function round(expr) {
    literal= lastLit;
    isString= isStr(value);
    if (as < 0) as= isString? 2 : 0;
-   parsed= dec(isString? value : String(value));
+   parsed= dec(isString? value : ("" + value));
    if (!parsed) fault(E_TYPE, literal);
    digits= parsed.d;
    exponent= parsed.x + (options[2] || 0);
@@ -2306,7 +2312,7 @@ function round(expr) {
       i= /0*$/.exec(digits)[0].length;
       value= +(result + (digits.substring(0, sizeOf(digits) - i) || "0") + "e" + (exponent + i));
       if (!isFinite(value) || (!value && digits)) fail(RUNTIME, E_MATH);
-      if (as && (!isInt(value) || Math.abs(value) > 9007199254740992 || (exponent + i < 0 && digits))) fail(RUNTIME, E_MATH);
+      if (as && (!isInt(value) || abs(value) > 9007199254740992 || (exponent + i < 0 && digits))) fail(RUNTIME, E_MATH);
       return value;
    }
    if (as == 2) {
@@ -2360,17 +2366,17 @@ function DateV(parts, count) {
 }
 
 function monthDays(year, month) {
-   return month == 2? (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)? 29 : 28) : month == 4 || month == 6 || month == 9 || month == 11? 30 : 31;
+   return month == 2? (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)? 29 : 28) : 30 + (month + (month > 7)) % 2;
 }
 
 /* Days since the civil epoch, valid for any Gregorian year. */
 function dayNumber(year, month, day) {
    var era, yoe;
    if (month < 3) year--;
-   era= Math.floor(year / 400);
+   era= floor(year / 400);
    yoe= year - era * 400;
-   return era * 146097 + yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100)
-      + Math.floor((153 * (month + (month > 2? -3 : 9)) + 2) / 5) + day - 1;
+   return era * 146097 + yoe * 365 + floor(yoe / 4) - floor(yoe / 100)
+      + floor((153 * (month + (month > 2? -3 : 9)) + 2) / 5) + day - 1;
 }
 
 /* Minutes from the Unix epoch to the start of a timestamp's minute. */
@@ -2381,7 +2387,7 @@ function epochMinutes(parts) {
 
 /* Decimal places left to a number of this size within 15 significant digits. */
 function places(value) {
-   return Math.max(0, 15 - sizeOf(String(Math.abs(value))));
+   return Math.max(0, 15 - sizeOf(("" + abs(value))));
 }
 
 /* A timestamp from seconds since the Unix epoch, shown at the given offset.
@@ -2395,7 +2401,7 @@ function unixDate(seconds, offset, literal) {
    var whole, date;
    if (!isNum(seconds)) fault(E_DATE, literal);
    seconds= +seconds.toPrecision(15);
-   whole= Math.floor(seconds);
+   whole= floor(seconds);
    date= new Date((whole + offset * 60) * 1000);
    return makeDate([date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(),
       +(date.getUTCSeconds() + seconds - whole).toFixed(places(whole)), offset], 7, literal);
@@ -2404,10 +2410,10 @@ function unixDate(seconds, offset, literal) {
 /* Validate fields and build the value; literal decides the error code. */
 function makeDate(parts, count, literal) {
    var i;
-   for (i= 0; i < count; i++) if (!isNum(parts[i]) || !isFinite(parts[i]) || (i != 5 && !isInt(parts[i]))) fault(E_DATE, literal);
+   for (i= 0; i < count; i++) if (!(i == 5? isNum(parts[i]) && isFinite(parts[i]) : isInt(parts[i]))) fault(E_DATE, literal);
    if (parts[0] < 1583 || parts[1] < 1 || parts[1] > 12 || parts[2] < 1 || parts[2] > monthDays(parts[0], parts[1])
          || (count > 3 && (parts[3] < 0 || parts[3] > 23 || parts[4] < 0 || parts[4] > 59 || parts[5] < 0 || parts[5] >= 61))
-         || (count > 6 && Math.abs(parts[6]) >= 1440))
+         || (count > 6 && abs(parts[6]) >= 1440))
       fault(E_DATE, literal);
    return new DateV(parts, count);
 }
@@ -2463,23 +2469,23 @@ function isDate(value) {
 }
 
 function pad(value, width) {
-   value= String(value);
+   value= ("" + value);
    return sizeOf(value) < width? zeros(width - sizeOf(value)) + value : value;
 }
 
 function dateStr(value) {
    var parts, result, seconds, zone;
-   if (!(value instanceof DateV)) value= castDate(value);
+   value= castDate(value);
    parts= value.p;
    result= pad(parts[0], 4) + "-" + pad(parts[1], 2) + "-" + pad(parts[2], 2);
    if (value.n > 3) {
-      seconds= String(parts[5]);
+      seconds= ("" + parts[5]);
       if (/e/.test(seconds)) seconds= parts[5].toFixed(20).replace(/0+$/, "");
       result+= (value.n > 6? "T" : " ") + pad(parts[3], 2) + ":" + pad(parts[4], 2) + ":" + (parts[5] < 10? "0" : "") + seconds;
    }
    if (value.n > 6) {
-      zone= Math.abs(parts[6]);
-      result+= zone? (parts[6] < 0? "-" : "+") + pad(Math.floor(zone / 60), 2) + ":" + pad(zone % 60, 2) : "Z";
+      zone= abs(parts[6]);
+      result+= zone? (parts[6] < 0? "-" : "+") + pad(floor(zone / 60), 2) + ":" + pad(zone % 60, 2) : "Z";
    }
    return result;
 }
@@ -2510,7 +2516,7 @@ function exportDate(value) {
 
 function dateField(value, key) {
    var i;
-   if (!(value instanceof DateV)) value= castDate(value);
+   value= castDate(value);
    // within a leap second, unix_seconds is the start of the next minute; the
    // sum is rounded like unixDate's, as it cancels digits before the epoch
    if (key == dateFields[7])
@@ -2524,8 +2530,8 @@ function dateField(value, key) {
  */
 function dateCmp(left, right, eq) {
    var i, minutesA, minutesB, partsA, partsB;
-   if (!(left instanceof DateV)) left= castDate(left);
-   if (!(right instanceof DateV)) right= castDate(right);
+   left= castDate(left);
+   right= castDate(right);
    if (left.n != right.n) return eq? 1 : fail(RUNTIME, E_DATE);
    partsA= left.p;
    partsB= right.p;
@@ -2659,16 +2665,19 @@ function concatArrays(arrays) {
  */
 var splitOpts= "?sep helement sdefault skeep ?ltrim ?rtrim ?trim bdiscard";
 
-/* Evaluate a split specification into {sep, element, def, keep, lt, rt, discard}. */
+/* Evaluate a split specification into the list of its options, in the order
+ * of splitOpts: [sep, element, default, keep, ltrim, rtrim, trim, discard].
+ */
 function splitSpec(src) {
    var config= opts(src, splitOpts, 0), literal= config.d >= 0, value= config[6];
    if (config[3] !== undefined && !/^[<>@]$/.test(config[3])) fault(E_OPTION, !(config.d & 8));
    if (value !== undefined && (config[4] !== undefined || config[5] !== undefined)) fault(E_OPTION, literal);
    due(config);
    if (config[0] === undefined) fault(E_OPTION, literal);
-   return {sep: config[0], element: config[1], def: config[2], keep: config[3],
-      lt: value !== undefined? value : config[4], rt: value !== undefined? value : config[5],
-      discard: config[7], lit: literal};
+   // "trim" stands for both sides; slot 8 says whether the options were literal
+   if (value !== undefined) config[4]= config[5]= value;
+   config[8]= literal;
+   return config;
 }
 
 function codes(str) {
@@ -2682,8 +2691,7 @@ function codes(str) {
  */
 function rxOpen(macroObj, subject) {
    var savedMatcher= matcher, ctx;
-   use(4, 256, 4);
-   matcher= ctx= {a: subject, n: sizeOf(subject), c: nodePath, m: {}, o: {}, i: 0, p: "", q: 0, K: [[], [], [], []]};
+   matcher= ctx= newMatcher(subject);
    ctx.R= {t: N_SEQ, k: [prep(macroObj.b, 1)], key: 1, lg: true};
    matcher= savedMatcher;
    return ctx;
@@ -2717,25 +2725,25 @@ function litAt(subject, pos, codeList) {
 
 function doSplit(config, str) {
    var charList= chars(str), length= sizeOf(charList), subject= [], i, out= [], seps= [], ltrims= [], rtrims= [], pos= 0, start, end, j, candidates, found,
-      savedMatcher= matcher, savedRx= rxMode, keep= config.keep, sepCodes, ctxS, ctxE, prefix= "", record,
-      storeS= !keep && !isStr(config.sep), storeT= (config.lt !== undefined || config.rt !== undefined) && !config.discard;
+      savedMatcher= matcher, savedRx= rxMode, keep= config[3], sepCodes, ctxS, ctxE, prefix= "", record,
+      storeS= !keep && !isStr(config[0]), storeT= (config[4] !== undefined || config[5] !== undefined) && !config[7];
    function emit(from, to, sepFrom, sepTo) {
       var codeList= subject.slice(from, to), len= to - from, left= 0, right= 0, temp, ctx, rest, sep= sepFrom < 0? null : charList.slice(sepFrom, sepTo).join(""), element;
-      if (isStr(config.lt)) {
-         temp= codes(config.lt);
+      if (isStr(config[4])) {
+         temp= codes(config[4]);
          if (litAt(codeList, 0, temp)) left= sizeOf(temp);
       }
-      else if (config.lt) {
-         temp= rxEnd(rxOpen(config.lt, codeList), 0, 0);
+      else if (config[4]) {
+         temp= rxEnd(rxOpen(config[4], codeList), 0, 0);
          if (temp > 0) left= temp;
       }
       rest= codeList.slice(left);
-      if (isStr(config.rt)) {
-         temp= codes(config.rt);
+      if (isStr(config[5])) {
+         temp= codes(config[5]);
          if (litAt(rest, sizeOf(rest) - sizeOf(temp), temp)) right= sizeOf(temp);
       }
-      else if (config.rt) {
-         matcher= ctx= rxOpen(config.rt, rest);
+      else if (config[5]) {
+         matcher= ctx= rxOpen(config[5], rest);
          temp= go(ctx.R, [0, sizeOf(rest)], [sizeOf(rest), sizeOf(rest)]);
          if (sizeOf(temp)) right= sizeOf(rest) - temp[0];
       }
@@ -2754,9 +2762,9 @@ function doSplit(config, str) {
    }
    for (i= 0; i < length; i++) subject[i]= codeOf(charList[i]);
    rxMode= 1;
-   if (isStr(config.sep)) sepCodes= codes(config.sep);
-   else ctxS= rxOpen(config.sep, subject);
-   if (config.element) ctxE= rxOpen(config.element, subject);
+   if (isStr(config[0])) sepCodes= codes(config[0]);
+   else ctxS= rxOpen(config[0], subject);
+   if (config[1]) ctxE= rxOpen(config[1], subject);
    while (pos < length) {
       if (ctxE) {
          matcher= ctxE;
@@ -2801,16 +2809,16 @@ function split(expr) {
 }
 
 function join(config, arr) {
-   var length= sizeOf(arr), meta= arr[META], parts= [], i, piece, constSep= isStr(config.sep), result;
-   if (!config.keep && !constSep && config.def === undefined) fault(E_OPTION, config.lit);
+   var length= sizeOf(arr), meta= arr[META], parts= [], i, piece, constSep= isStr(config[0]), result;
+   if (!config[3] && !constSep && config[2] === undefined) fault(E_OPTION, config[8]);
    if (!(meta && meta.o)) meta= 0;
    use(length * 2);
    for (i= 0; i < length; i++) {
       piece= elem(arr, i);
       if (!isStr(piece)) fail(RUNTIME, E_TYPE);
-      if (meta && !config.discard) piece= (meta.l? meta.l[i] : "") + piece + (meta.r? meta.r[i] : "");
+      if (meta && !config[7]) piece= (meta.l? meta.l[i] : "") + piece + (meta.r? meta.r[i] : "");
       parts.push(piece);
-      if (i < length - 1) parts.push(config.keep? "" : constSep? config.sep : meta && meta.s && meta.s[i] != null? meta.s[i] : config.def);
+      if (i < length - 1) parts.push(config[3]? "" : constSep? config[0] : meta && meta.s && meta.s[i] != null? meta.s[i] : config[2]);
    }
    result= parts.join("");
    use(1, sizeOf(result) * 2);
@@ -2889,7 +2897,7 @@ function act(action) {
          if (!isArr(temp) || sizeOf(temp) % 2) fail(INVALID, E_ARGS);
          for (i= 0; i < sizeOf(temp); i+= 2) chk(temp[i], "l"), chk(temp[i + 1], "v");
          constNs= new Ns(shallow(constNs.v), K_CONST, true);
-         for (i= 0; i < sizeOf(temp); i+= 2) set(constNs.v, String(temp[i]), copy(val(temp[i + 1])));
+         for (i= 0; i < sizeOf(temp); i+= 2) set(constNs.v, ("" + temp[i]), copy(val(temp[i + 1])));
       }
       stashNs= new Ns({}, K_STASH, true);
       run(action, 2);
@@ -2963,7 +2971,7 @@ function act(action) {
       stashNs= new Ns(shallow(savedOuter.v), K_STASH, savedOuter.o === true? true : {a: savedOuter.o.a, c: shallow(savedOuter.o.c)});
       temp= {};
       for (i= 2; i < length; i+= 2) {
-         key= String(action[i]);
+         key= ("" + action[i]);
          value= copy(val(action[i + 1]));
          put(stashNs, [key], value, true);
          temp["$" + key]= 1;
@@ -2992,7 +3000,7 @@ function act(action) {
 /* Ownership node at a path. */
 function ownAt(ns, keyList) {
    var own= ns.o, i;
-   for (i= 0; i < sizeOf(keyList); i++) own= ownChild(own, !i && ns.k && isNum(keyList[0])? String(keyList[0]) : keyList[i]);
+   for (i= 0; i < sizeOf(keyList); i++) own= ownChild(own, !i && ns.k && isNum(keyList[0])? ("" + keyList[0]) : keyList[i]);
    return own;
 }
 
@@ -3169,9 +3177,9 @@ var brokenProto= (function() {
    var probe= {}, broken= true;
    try {
       if (defineProperty && getDescriptor) {
-         defineProperty(probe, "__proto__", {value: 1, writable: true, enumerable: true, configurable: true});
-         broken= !(getDescriptor(probe, "__proto__") && getDescriptor(probe, "__proto__").value === 1 && hasOwn.call(probe, "__proto__")
-            && typeof JSON != "undefined" && hasOwn.call(JSON.parse('{"__proto__":1}'), "__proto__"));
+         defineProperty(probe, PROTO, {value: 1, writable: true, enumerable: true, configurable: true});
+         broken= !(getDescriptor(probe, PROTO) && getDescriptor(probe, PROTO).value === 1 && hasOwn.call(probe, PROTO)
+            && typeof JSON != "undefined" && hasOwn.call(JSON.parse('{"__proto__":1}'), PROTO));
       }
    }
    catch (x) {}
@@ -3213,12 +3221,11 @@ JGraft.prototype.apply= function(input, options) {
          error.name= "JGraftError";
          error.code= codeNames[failure.c];
          if (failure.c == RESOURCE) error.resource= failure.message;
-         error.limits= {};
-         for (key in limits) if (hasOwn.call(limits, key)) error.limits[key]= limits[key];
          error.logs= logs;
          error.counts= this.counts= counts();
          // the diagnostics below must not fail on the budget that just ran out
          opsMax= memMax= objectsMax= depthMax= 1 / 0;
+         error.limits= shallow(limits);
          try {
             error.inputPath= cellKeys(nodePath);
             error.graftPath= locate(this.graft, currentDir, []);
