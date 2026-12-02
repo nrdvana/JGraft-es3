@@ -72,7 +72,7 @@ the JavaScript API for applying one.
 This implementation exists for pages that must work in the browsers of the
 early 2010s, or that simply don't want to pay much for the feature:
 
-  * **One file, no dependencies**, about 39 KB minified (17 KB gzipped).
+  * **One file, no dependencies**, about 38 KB minified (17 KB gzipped).
   * **ES3 syntax in strict mode.** It is tested on PhantomJS 1.9, Node 0.10
     and current Node, and runs unaltered in modern engines.
   * **Complete.** All eleven actions and all sixty-seven expressions of
@@ -428,3 +428,10 @@ built.
   * [RFC 6902, JSON Patch](https://www.rfc-editor.org/rfc/rfc6902), the rigid
     alternative, for when the data is known to be exactly the revision the
     patch was made from.
+
+## Copyright and License
+
+This software is primarily composed of LLM-generated code, with human
+direction for various design aspects.  To the extend permitted by law, it is
+copyright (c) 2006 by Michael Conrad and distributed under the terms of the
+[BSD 3-Clause License](LICENSE).
