@@ -111,7 +111,7 @@ snapshot taken when the record was made. A `"fail"` record is added before
 ## Data model
 
   * **Strings** are sequences of Unicode code points for LENGTH, SLICE,
-    captures and character matching. A surrogate pair is one character; a lone
+    SPLICE, captures and character matching. A surrogate pair is one character; a lone
     surrogate is one character.
   * **Numbers** are JavaScript doubles. Results that overflow, are not a
     number, or underflow to zero from a nonzero value fail with
@@ -156,7 +156,7 @@ Run `prove` from the repository root. The suite is Perl TAP driving JavaScript
 and needs no npm packages. `TESTJS=node`, `TESTJS=phantomjs` or `TESTJS=all`
 selects the engine; the default is PhantomJS when installed, otherwise Node.
 
-`t/20-*.t` run the 3,408 conformance cases supplied by the specification
+`t/20-*.t` run the 3,520 conformance cases supplied by the specification
 (`jgraft-spec/conformance`, a Git submodule), using their `lazy` expectations.
 `t/30`–`t/33` add checks the fixtures cannot make: the `outputDate` option, that the input is never
 modified, with a randomised editing test, and a randomised comparison of the

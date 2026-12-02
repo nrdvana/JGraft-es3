@@ -15,12 +15,15 @@ TAP(function(t) {
    function tPath(){var p=['TEMP',pick(['s','t'])];if(!rnd(3))p.push(pick(['a','b',0]));return p}
    function src(cur){var r=rnd(6);return r<4?realPath(cur,'NODE'):r<5?sPath():tPath()}
    function dst(cur){var r=rnd(6);return r<4?destPath(cur,'NODE'):r<5?sPath():tPath()}
-   function value(cur,d){var r=rnd(8);if(r<1)return rnd(10);if(r<5)return src(cur);if(r==5)return {k:d?value(cur,d-1):1};if(r==6)return [[d?value(cur,d-1):2,src(cur)]];return ['SLICE',{ofs:0},src(cur)]}
+   function value(cur,d){var r=rnd(9);if(r<1)return rnd(10);if(r<5)return src(cur);if(r==5)return {k:d?value(cur,d-1):1};if(r==6)return [[d?value(cur,d-1):2,src(cur)]];if(r==7)return ['SLICE',{ofs:0,base:['VAL',src(cur)]}];return ['SLICE',{ofs:0},src(cur)]}
    function half(p){if(typeof p[p.length-1]=='number'&&!rnd(2)){p=p.slice();p[p.length-1]+=pick([-0.5,0.5]);}return p}
    function action(cur){var r=rnd(10),i,a;
      if(r<4){a=['COPY'];for(i=rnd(2)+1;i--;)a.push(value(cur,2),dst(cur));return a}
      if(r<8){a=['MOVE'];for(i=rnd(3)+1;i--;)a.push(rnd(9)?src(cur):null,rnd(9)?half(dst(cur)):null);return a}
-     a=realPath(cur,'NODE');return ['SPLICE',a,rnd(2)?{ofs:rnd(2),len:rnd(2)}:rnd(2),value(cur,1)]}
+     // a span of the current node, of a node below it, or of something reached through a stash reference
+     r=rnd(6);a=r<1?rnd(2):r<2?[[rnd(2),rnd(2)]]:{ofs:rnd(2),len:rnd(2)};
+     if(r>1){if(r>4)a.base=['VAL',sPath()];if(rnd(4))a.path=[realPath(r>4?null:cur,'NODE').slice(1)];}
+     return ['SPLICE',a,rnd(3)?value(cur,1):pick(['p','q'])]}
       function fuzz(start, rounds, len) {
       var bad= [], acc= 0, r, j, g, inp, before, out, out2, cand, cur, e1;
       seed= start;

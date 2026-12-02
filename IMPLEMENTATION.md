@@ -1,15 +1,15 @@
 # Implementation notes
 
 Agent-facing notes for the rewrite of `src/JGraft.js` against the current
-`jgraft-spec/SpecV1.md` (submodule commit `fd1717f`). Stable conventions live in
+`jgraft-spec/SpecV1.md` (submodule commit `b6eb5d4`). Stable conventions live in
 [AGENTS.md](AGENTS.md); the public API is described in [README.md](README.md).
 
 ## Status
 
-`src/JGraft.js` is a complete rewrite for spec `b5b3e93`. All 3,408 conformance
+`src/JGraft.js` is a complete rewrite, current to spec `b874c1a`. All 3,520 conformance
 cases pass (`lazy` expectations) on PhantomJS 1.9.2, Node 0.10.48 and current
-Node, in both source and minified form. Minified size is 39,085 bytes (17,476
-gzipped), or 38,758 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
+Node, in both source and minified form. Minified size is 38,605 bytes (17,462
+gzipped), or 38,269 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
 after one size pass (it was 43,737 before). The previous implementation is in Git history
 (`src/JGraft.js` before the rewrite).
 
@@ -50,17 +50,17 @@ Sections of `src/JGraft.js`, in file order:
 | Value context, Paths | `val`, `selector`, `pathOf`, `readPath`, `fetch`, `target`, `sync` |
 | Matching single nodes | `attempt`, `match`, `matchValue`, `matchOp`, `bind`, `macro`, `tryMatch` |
 | Matching arrays and strings | interval helpers, `opts`, `prep`, `leafTest`, `hit`, `index`, `go`, `fold`, `inWith`, `one`, `note`, `trace`, `resolve`, `arrayMatch` |
-| Expressions, Function expressions | `each`, `exec`, `execMore`, `cmp`, `span`, `slice`, `charSet` |
+| Expressions, Function expressions | `each`, `exec`, `execMore`, `cmp`, `span`, `slice` (SLICE and SPLICE), `charSet` |
 | Decimal arithmetic | `dec`, `zeros`, `numStr`, `round` |
 | Dates | `DateV`, `castDate`, `dateStr`, `dateCmp` |
 | SPLIT metadata | `getM`, `setMetas`, `appendMeta`, `concatArrays` |
 | SPLIT, JOIN, ATSPLIT | `splitSpec`, `rxOpen`, `rxEnd`, `doSplit`, `join`, `atsplit` |
-| Actions | `act`, `store`, `move`, `splice` |
+| Actions | `act`, `store`, `move` (SPLICE is `slice(action, 1)`) |
 | Public API | `JGraft`, `apply`, `locate`, `finish`, `strip` |
 
 ## What the fixtures require of lazy mode
 
-`jgraft-spec/conformance` has 3,408 leaf cases in 23 files
+`jgraft-spec/conformance` has 3,520 leaf cases in 23 files
 (`94-directive-ids.json` is the only one that uses numeric opcodes). Every `lazy`
 expectation is deterministic except three numeric-range cases in file 06 that
 allow `output` or `runtime_error`. Consequences:
@@ -106,10 +106,12 @@ functions from 40, actions from -1), IDs implied by position:
     `a` action, `m` node match, `q` sequence match, `r` regex, `p` path,
     `k` path selector, `l` literal name, `_` literal name or null,
     `x` unchecked. Value classes carry a type mask (`masks`) and for
-    `i`/`u`/`j` an integer domain.
+    `i`/`u`/`j` an integer domain. Every lowercase letter is taken, so new
+    classes are symbols (`$ ! @ ? #`) and must be added to the unpacking
+    regex as well as to `masks`.
 
 Names are the only uppercase letters, so one
-`replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?]*)/g, fn)` unpacks everything at load.
+`replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?#]*)/g, fn)` unpacks everything at load.
 Keep class characters out of `[A-Z]` and be careful with mechanical edits to
 the string: `0E` and `0P` once turned `END` into a shape character.
 
@@ -120,7 +122,7 @@ child with bad arity fails only when reached. During array preparation
 `check(…, 1)` lets `m` accept sequence opcodes.
 
 What the table cannot express is done by the handler before its first
-evaluation: `REP` bounds, `SLICE`/`SPLICE` spans (`slice`, `span`, `litSpan`),
+evaluation: `REP` bounds, `SLICE`/`SPLICE` spans (`slice`, `span`),
 type agreement (`agree` for CONCAT/LESS), option objects (`opts`), CHARS
 operands, ADD/MUL operand forms.
 
@@ -128,15 +130,73 @@ Dispatch is a `switch` on the ID in `exec`/`execMore`/`act`/`matchOp`.
 
 ### Operand helpers
 
+  * `known(source)` — the type of a source whose value is known without
+    evaluation, or `false` for a computed directive. `[DATA, x]` counts as
+    the literal `x` (spec: Validation), so every literal test goes through
+    this one helper: `pre` (pre-evaluation type), `chk` (integer test on a
+    literal number), `av` and `selector` (`known(source) & T_SCALAR` is the
+    "operand was literal" flag), and `opts` (`.d` is `-1` only when `known`
+    is false). An array or object inside `DATA` is data; only scalars and
+    options are tracked as literal, as for values written without `DATA`.
+    Fixtures that need a value of unknown type must use `CASE` or a
+    reference, not `DATA`.
+  * Macro kinds — `typeOf` gives a macro one type bit per kind (`T_MAC`
+    shifted by opcode: ACT 128, VAL 256, PAT 512, REG 1024), and `ACT`, `VAL`,
+    `PAT`, `REG` have their own return classes (`^ ~ | h`). The masks of
+    `h`, `@`, `?` admit only REG and `#` only VAL, so a wrong kind needs no
+    handler code: written in place it fails the static type test
+    (`INVALID_GRAFT`, spec: "each macro type is a distinct type"), and
+    through a reference it fails `okVal` (`RUNTIME_ERROR`). Test "any
+    macro" with `type > T_DATE`. Expanding the wrong kind (`CALL`, `EX`) is
+    `INVALID_GRAFT` at the point of expansion.
   * `av(e, i, class)` — evaluate `e[i]` in value context and check the result;
     a mismatch is `RUNTIME_ERROR`. Sets `lastLit`.
   * `operand(e, i, class)` — the same for an optional operand that defaults to
     the current node.
   * `fault(message[, lit])` — `INVALID_GRAFT` when the operand was literal
     (`lastLit`, or the explicit flag), else `RUNTIME_ERROR`.
-  * `opts(src, spec)` — named options: a literal object is checked first
-    (`INVALID_GRAFT`), then the value is evaluated in full and checked again
-    (`RUNTIME_ERROR`). Used by GROUP, SLICE/SPLICE, ROUND, SPLIT/JOIN.
+  * `val(source, keep)` — value context. Every member of a literal object or
+    escaped array is evaluated inside `attempt` (through `boxed`, which leaves
+    the value in `boxValue` so nothing is allocated per member), even after
+    one has failed, so an `INVALID_GRAFT` in any member wins over a
+    `RUNTIME_ERROR` in another whatever the property order. A failed member
+    leaves its `Failure` in its slot; when the container is complete the
+    first failure is raised, which makes nesting work without more code.
+    With `keep` the container is returned as it is and the failure is left in
+    the global `kept` (only `opts` uses this; it clears `kept` first, because
+    a source which is not a container does not set it). `attempt` records
+    what it trapped in `lastFail`. Measured cost when nothing fails: under 1%
+    on Node 0.10 and about 4% on current Node for a graft that does little but build
+    objects.
+  * `opts(src, spec, scalar, tuple)` — named options for GROUP, SLICE/SPLICE,
+    ROUND and SPLIT/JOIN/ATSPLIT. `spec` is a string of `Cname` words (class
+    letter, then option name). Returns the values as an array in spec order,
+    so handlers index options instead of looking names up.
+      * A literal object has every property checked statically first
+        (`INVALID_GRAFT`). The argument is then evaluated once with
+        `val(src, 1)`. A `RUNTIME_ERROR` in a member is held: the `Failure`
+        takes the value's slot (so presence checks still see the option) and
+        is returned as `.e`, as is a member of the wrong type. The handler
+        runs its literal checks and then calls `due(config)` to raise it.
+        This is what keeps a failing sibling option from hiding an invalid
+        literal. The same holds for the elements of a literal tuple.
+      * Options given through `DATA` skip the static pass (their members
+        are data, not expressions) and are judged in the second pass, where
+        the failure kind comes from `.d`: an unknown key is `INVALID_GRAFT`
+        unless `.d < 0`, a wrong-typed member unless its bit is set.
+      * `.d` is a bit mask of the slots whose value was computed (all bits
+        when the whole argument was an expression). A failed check is
+        `INVALID_GRAFT` only when `!(config.d & slotsInvolved)`.
+      * A computed object is checked as data (`RUNTIME_ERROR`).
+      * A non-object value fills slot `scalar`; with `tuple`, a two-element
+        array fills the listed slots. Slots past the end of `spec` are
+        scratch: SLICE's second tuple element lands in slot 5 (length, or
+        when negative a limit from the end), and GROUP's scalar lands in
+        slot 5 because the option it names depends on its type.
+    The options argument itself has a table class (`:` span, `;` ROUND,
+    `,` GROUP, `@` SPLIT), so a literal scalar of the wrong type, or an
+    expression which cannot produce any options form (`[SLICE, [NOT, true]]`),
+    is `INVALID_GRAFT` from the up-front check.
   * `agree(e, i, mask)` — static type agreement between arguments.
 
 ### State and error trapping
@@ -146,7 +206,8 @@ Globals: current node (`nodeNs`, `nodePath`, cached `nodeVal`), the namespaces
 WITH/LOCAL/REDUCE), `isMode`, `rxMode`, `sink` (captures, or 0), `capBase`, `matcher`
 (the array match in progress), `currentDir` (directive being executed, for error
 paths), `refMeta` (SPLIT element metadata of the last value), `special` (a macro
-or date exists), `lastLit`, and the counters. Scoping directives save what
+or date exists), `refPath` (resolved path of the last value when a reference
+produced it; see SLICE and SPLICE), `lastLit`, and the counters. Scoping directives save what
 they change in locals and restore on exit.
 
 One function, `attempt(fn, a, b)`, holds the only `try/catch` used for match
@@ -216,12 +277,92 @@ computed array use a throwaway read-only namespace around the value, so
 `CURPROP` is `null` at its root and the index inside MAP.
 
 `pathOf(src, defaultNs[, half])` turns a path-context argument into
-`{i: namespace opcode, k: selectors, lit}`, expanding computed arrays one
+`{i: namespace opcode, k: selectors}`, expanding computed arrays one
 level. `readPath`/`fetch` read it (through `walk` and `step`, which resolve
 aliases and honour pending deletions); `target` gives the namespace and
 absolute selectors for `put(ns, keys, value, own[, mode])`, the only writer.
 With `mode` set, `put` returns the owned container of the final selector
 without assigning, which MOVE and SPLICE use.
+
+### SLICE and SPLICE
+
+One function, `slice(expr, write)`, serves both (spec `b6eb5d4`: SPLICE lost
+its path argument and takes SLICE's configuration; both gained `base`; SPLICE
+gained string targets). The whole change made the build 73 bytes smaller than
+with the old array-only SPLICE. Order of work:
+
+ 1. `opts(expr[1], spanSpec, 0, [0, 5])` evaluates the configuration in any
+    form (integer, `[ofs, len]`, options object) into `[ofs, len, lim, path,
+    base]`. Literal bounds are checked against each other before anything
+    else, then `due` raises any held option failure.
+ 2. The base. Reading: `expr[2]` if present, else the `base` option, else the
+    current node; a `VAL` macro is expanded with `val(body)`, any other macro
+    kind is `RUNTIME_ERROR`. Class `#` (string, array, object, macro) is the
+    static check on both the positional argument and the option, and it is
+    the same domain for SLICE and SPLICE.
+
+    Writing uses the same value. SPLICE then needs to know where it came
+    from: `exec` leaves the resolved path of a reference expression in the
+    global `refPath`, every other expression (and an array or object
+    constructor in `val`) clears it, and `EX` of a value macro returns
+    without clearing so a chain of macros is transparent. `slice` zeroes
+    `refPath` before looking at the base and afterwards requires a path in
+    NODE, STASH or TEMP. This is a runtime value check ("was this value a
+    writable location"), the design the spec author intended; it replaced a
+    function that walked macro bodies looking for a reference and is 135
+    bytes smaller. Recursion through `EX` is charged to `depth` by `exec`
+    (file 91).
+
+    Error codes (settled with the spec author): the Validation section of
+    the spec is the only source of `INVALID_GRAFT`, and directive sections
+    add none. A base that is not writable, whether a literal string, a
+    computed value, a `CONST`/`CAP` reference or a macro of another shape,
+    is `RUNTIME_ERROR`. A stricter mode may upgrade the cases that are
+    literal in the graft; fixtures list that under `strict`. `INVALID_GRAFT`
+    can still come out of expanding the base when a directive inside it
+    violates a Validation rule of its own (unknown opcode, `EX` of an action
+    macro).
+ 3. The `path` option is walked from the base value; for a write it is also
+    appended to the selectors of the location. A `STASH` root is a legal base
+    as long as the path leads below it, which is why `target()` is not used
+    here.
+ 4. `span` resolves the bounds against the target's length.
+ 5. SLICE returns `cut(...)`. SPLICE evaluates every replacement, then either
+    edits the array in place (`put(..., 1)` returns it owned; metadata list
+    rebuilt through `setMetas`; per-index ownership dropped) or builds the
+    new string and stores it with an ordinary `put`. The ordinary `put` is
+    what makes a string edit "an overwrite": the SPLIT metadata of the
+    element holding the string is untouched, and the current node can be
+    the string itself, including the root.
+
+String replacements are not copied or converted: a date is not a string here
+even though storing one into the input tree would export it as text.
+
+The same rule applies to COPY and MOVE (spec text and seven fixtures in files
+01 and 02 were changed with the author): the domain of a destination or MOVE
+source is "a selector, or a NODE, STASH or TEMP reference", decided by the
+opcode alone, so `[COPY, 7, [CONST, "x"]]` is `INVALID_GRAFT`. Writing or
+moving the root of STASH (`[COPY, 7, [STASH]]`) is in the domain and fails
+with `RUNTIME_ERROR` whether the path is literal or computed; `pathOf` no
+longer tracks whether a path was literal. `[TEMP]` alone is still
+`INVALID_GRAFT`, as an arity error of TEMP itself.
+
+Behaviour chosen where spec `b6eb5d4` and its fixtures are silent (reported to
+the author; revisit when fixtures appear):
+
+  * A literal SLICE base of an impossible type (`[SLICE, 0, 7]`,
+    `{base: null}`) is `INVALID_GRAFT` through class `#`; a date base is
+    rejected the same way since none of its fields can be sliced.
+  * A SLICE base that is an `ACT`, `PAT` or `REG` macro is `RUNTIME_ERROR`;
+    it is refused, not expanded, so the "`REG` expanded outside regex
+    context" rule is not applied.
+  * A SPLICE base naming `TEMP` is accepted and fails with `RUNTIME_ERROR`
+    because the action's TEMP is empty.
+  * A base macro whose expansion is itself a macro is not expanded again
+    (`RUNTIME_ERROR`, not sliceable).
+  * In a SPLICE base only `EX` passes a location through. `LOCAL`, `CASE` and
+    so on around a reference are `RUNTIME_ERROR` even though they return the
+    referenced value.
 
 ### Node matching
 
@@ -532,7 +673,6 @@ Ideas not yet tried, largest expected gain first:
     class letter passed to `av`; handlers could take evaluated arguments.
   * `execMore`, `matchOp` and `act` are long `switch` statements; the old
     code measured range-based decision trees as slightly smaller.
-  * `span`/`litSpan`/`spanOpts` still overlap.
   * `dateStr`/`pad`/`zeros` and `numStr` could share more with `dec`.
 
 ## Spec questions and answers
@@ -596,8 +736,9 @@ where the fixtures require it.
 | `t/10-api.t` | Constructor, `apply`, counts, error fields |
 | `t/20-NN-*.t` | One runner per fixture file `NN` |
 | `t/30-ownership.t` | Hand-written copy-on-write cases; the input must not change |
-| `t/31-ownership-fuzz.t` | Random COPY/MOVE/SPLICE grafts, grown one accepted action at a time; input unchanged, and shared result equals `{clone: true}` result |
+| `t/31-ownership-fuzz.t` | Random COPY/MOVE/SPLICE grafts, grown one accepted action at a time; input unchanged, and shared result equals `{clone: true}` result. SPLICE uses every configuration form, relative paths and stash bases |
 | `t/32-matcher-fuzz.t` | Random sequence patterns against a brute-force oracle that enumerates every complete match and applies the resolution rules literally |
+| `t/34-span-base.t` | SLICE/SPLICE `base` and string-target cases the spec fixtures leave open; see "SLICE and SPLICE" for which are spec text and which are choices |
 | `t/33-output-date.t` | The `outputDate` option of `apply`: default strings, `true` for timestamps as Dates, a callback, and failure cases; `unix_seconds` with decimal fractions and host Dates |
 
 The harness (`t/lib/TestJGraft.js`) reads `lazy` from spec fixtures and maps it
@@ -605,6 +746,24 @@ onto its older internal shape (`output`, `errors`, `logs`); inline suites in
 `t/02` still use that shape directly. It maps `needJsonProto` to the skip used
 when `forbidProto` is on, and for the suite named for `__proto__` it then also
 accepts `UNSUPPORTED_GRAFT`, as the fixture README permits.
+
+Known failure: a long run of the `t/31` generator (39 seeds x 200 rounds)
+finds grafts made only of MOVE and COPY that modify the caller's input. They
+reproduce on the commit before the SLICE/SPLICE change (`0ce548b`) and are not
+fixed. Minimal forms, against the `mk()` tree of `t/31`:
+
+    [MOVE, [NODE,"h"], [NODE,"h",0,"n1"], [NODE,"h",-1], [NODE,"a","b"]],
+    [MOVE, [NODE,"a","b","n1",2], [NODE,"a","e"]]
+      -> input.h loses its last element
+
+    [MOVE, [NODE,"h"], [TEMP,"s","a"], [NODE,"c","a","b","c"], [NODE,"h",false]],
+    [MOVE, [NODE,"h",-1], [NODE,"a"]],
+    [COPY, [NODE], [NODE,"a","x"]]
+      -> input.c.a.b.c.x is replaced
+
+Both move a shared subtree to a place reached through an array that the same
+MOVE vivified or appended to, and a later action then writes through it as if
+it were owned. The three short seeds in the suite do not reach them.
 
 Both fuzzers found or guard real defects: `t/31` reproduces two ownership
 bugs fixed during the rewrite (a vivified path under an owned container
@@ -635,7 +794,7 @@ partial output.
     Minified output must be run through the test suite on all three engines.
   * `tools/switchtree.js` is an optional build step that rewrites the four
     opcode switches as binary searches of comparisons before minifying
-    (39,085 -> 38,758 bytes, gzip 17,476 -> 17,420):
+    (38,605 -> 38,269 bytes, gzip 17,462 -> 17,420):
 
         node tools/switchtree.js src/JGraft.js > /tmp/JGraft.pre.js
         terser /tmp/JGraft.pre.js --ecma 5 --ie8 --compress passes=3 --mangle --format ascii_only=true --output /tmp/JGraft.min.js

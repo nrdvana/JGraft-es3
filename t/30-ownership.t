@@ -67,7 +67,7 @@ TAP(function(t) {
       {list: [{n: 9}, {n: 0}, {n: 7}]});
 
    run('splice into a shared array', {list: [{n: 0}, {n: 1}], other: 1},
-      [['SPLICE', 'list', {ofs: 1, len: 0}, ['NODE', 'list', 0]], ['COPY', 5, ['NODE', 'list', 1, 'n']],
+      [['SPLICE', {path: [['list']], ofs: 1, len: 0}, ['NODE', 'list', 0]], ['COPY', 5, ['NODE', 'list', 1, 'n']],
          ['COPY', 6, ['NODE', 'list', 2, 'n']]],
       {list: [{n: 0}, {n: 5}, {n: 6}], other: 1});
 
@@ -86,8 +86,29 @@ TAP(function(t) {
 
    run('captures address the tree as it was matched', ['a', 'b', 'c', 'd'],
       [['MATCH', [[['REP'], ['GROUP', 'hit', 'b', 'c'], ['REP']]],
-         ['SPLICE', ['NODE'], ['CAP', 'hit'], 'X']]],
+         ['SPLICE', ['CAP', 'hit'], 'X']]],
       ['a', 'X', 'd']);
+
+   run('splice of a string below a shared container', {a: {text: 'abc', keep: [1]}, b: {y: 2}},
+      [['SPLICE', {path: [['a', 'text']], ofs: 1, len: 1}, 'X', 'Y']],
+      {a: {text: 'aXYc', keep: [1]}, b: {y: 2}},
+      function(out, input) {
+         t.ok(out.b === input.b, 'sibling subtree is the same object');
+         t.ok(out.a.keep === input.a.keep, 'sibling of the string is the same object');
+      });
+
+   run('splice of a string that is the root', 'abc', [['SPLICE', -1, 'd', 'e']], 'abde');
+
+   run('splice through a stash reference leaves the copied source alone', {list: [{n: 0}, {n: 1}]},
+      [['COPY', ['NODE', 'list'], ['STASH', 's', 'list']],
+         ['SPLICE', {base: ['VAL', ['STASH', 's']], path: [['list']], ofs: 0, len: 1}, ['NODE', 'list', 1]],
+         ['COPY', 7, ['STASH', 's', 'list', 0, 'n']],
+         ['COPY', ['STASH', 's', 'list'], 'saved']],
+      {list: [{n: 0}, {n: 1}], saved: [{n: 7}, {n: 1}]});
+
+   run('a slice through a base macro is a snapshot', {list: [{n: 0}, {n: 1}]},
+      [['COPY', ['SLICE', {base: ['VAL', ['NODE', 'list']], len: 1}], 'part'], ['COPY', 5, ['NODE', 'list', 0, 'n']]],
+      {list: [{n: 5}, {n: 1}], part: [{n: 0}]});
 
    run('RAISE data is a snapshot', {a: {x: 1}},
       [['RAISE', 'info', 'note', ['NODE', 'a']], ['COPY', 2, ['NODE', 'a', 'x']]],

@@ -71,6 +71,10 @@ var isMode;                          // true while "is" mode is in effect
 var rxMode;                          // true while matching characters
 var sink;                            // captures being collected: array of [name, record], or 0
 var capBase;                         // path cell of the node where the current match began
+var boxValue;                        // the value boxed() last produced
+var kept;                            // the failure val() left in the value it last built, or 0
+var lastFail;                        // the RUNTIME_ERROR most recently trapped by attempt()
+var T_SCALAR= T_NULL | T_BOOL | T_NUM | T_STR;
 var lastLit;                         // was the operand most recently fetched by av() a literal?
 var logs;                            // RAISE records of the current attempt
 var forbidProto;                     // reject "__proto__" keys with UNSUPPORTED_GRAFT
@@ -79,6 +83,7 @@ var special;                         // a macro or date has been created during 
 var dateOut;                         // apply option outputDate: how dates are exported
 var currentDir;                      // the directive being executed, for error reports
 var refMeta;                         // SPLIT element metadata of the last value, when it was a direct reference
+var refPath;                         // resolved path of the last value, when a reference (possibly through EX) produced it
 
 function Failure(code, message) {
    this.c= code;
@@ -114,7 +119,7 @@ function Macro(kind, body) {
 function typeOf(value) {
    var type= typeof value;
    return value === null? T_NULL : type == "boolean"? T_BOOL : type == "number"? T_NUM : type == "string"? T_STR
-      : type != "object"? 0 : value instanceof Macro? T_MAC : value instanceof DateV? T_DATE
+      : type != "object"? 0 : value instanceof Macro? T_MAC << value.k - X_ACT : value instanceof DateV? T_DATE
       : (type= objectTag.call(value)) == "[object Array]"? T_ARR : type == "[object Date]"? T_DATE : T_OBJ;
 }
 
@@ -259,7 +264,7 @@ function copy(value, forData) {
       use(1, sizeOf(value) * 2);
       result= value;
    }
-   else if (forData && type == T_MAC) fail(RUNTIME, E_CONTEXT);
+   else if (forData && type > T_DATE) fail(RUNTIME, E_CONTEXT);
    else result= forData && type == T_DATE? exportDate(value) : value;
    return result;
 }
@@ -454,14 +459,22 @@ function put(ns, keyList, value, own, mode) {
  *   k path selector    l literal name    _ literal name or null    x unchecked
  *   v any  b boolean  n number  i integer  u non-negative integer  s string
  *   y array  o object  t string|array  z number|null  w array|null
+ *   # span base: string|array|object|VAL macro
+ * A macro has one type bit per kind (ACT, VAL, PAT, REG, in opcode order from
+ * T_MAC), so a macro of the wrong kind fails an argument's type test like
+ * any other value: statically when the generator is written in place, and
+ * as a computed value otherwise.  h, @ and ? accept a REG macro.
+ * and the options argument of a directive which also accepts a scalar form:
+ *   : span: integer|array|object    ; ROUND: integer|object
+ *   , GROUP: boolean|integer|string|object
  * The three segments are expressions from -5, functions from 40, and actions.
  */
-var masks= {v: 255, x: 255, b: 2, n: 4, i: 4, u: 4, s: 8, y: 16, o: 32, t: 24, z: 5, w: 17,
-   c: 34, h: 128, d: 64, e: 13, k: 30, g: 12, j: 12, f: 255, "$": 14, "!": 78, "@": 168, "?": 136};
+var masks= {v: 2047, x: 2047, b: 2, n: 4, i: 4, u: 4, s: 8, y: 16, o: 32, t: 24, z: 5, w: 17,
+   c: 34, h: 1024, "^": 128, "~": 256, "|": 512, d: 64, e: 13, k: 30, g: 12, j: 12, f: 2047, "$": 14, "!": 78, "@": 1064, "?": 1032, "#": 312, ":": 52, ";": 36, ",": 46};
 var expressions= {}, actions= {};
 (function() {
    function build_table(table, id, spec) {
-      spec.replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?]*)/g, function(all, name, ret, min, shape, cls) {
+      spec.replace(/([A-Z]+)(.)(\d)(.)([a-z_$!@?#:;,]*)/g, function(all, name, ret, min, shape, cls) {
          table[name]= table[id]= {
             i: id++,
             r: masks[ret],
@@ -475,7 +488,7 @@ var expressions= {}, actions= {};
    build_table(actions, -1,
       "JGRAFTv1*xa"  + "RAISEv23xsv"  + "ATv1*pa"      + "ATSPLITv2*p@a"
     + "MATCHv1*ma"   + "IFv0%maa"     + "COPYv2&vp"    + "MOVEv2&xx"
-    + "SPLICEv2*pxv" + "WHILEv1*ba"   + "CALLv1&plv"
+    + "SPLICEv1*:v"  + "WHILEv1*ba"   + "CALLv1&plv"
    );
    build_table(expressions, -5,
       "CAPv0*k"      + "TEMPv1*k"     + "STASHv0*k"    + "CONSTv0*k"
@@ -484,20 +497,20 @@ var expressions= {}, actions= {};
     + "ARRAYb0*iq"   + "STRb01r"      + "NUMb02zz"     + "BOOLb00"
     + "DATEb00"      + "CHARSb0*x"    + "WITHb3&mlv"   + "REPb03uiq"
     + "STARTb00"     + "ENDb00"       + "CANb0*q"      + "CANTb0*q"
-    + "SEQb0*q"      + "GROUPb1*xq"   + "LONGb0*q"     + "SHORTb0*q"
+    + "SEQb0*q"      + "GROUPb1*,q"   + "LONGb0*q"     + "SHORTb0*q"
     + "NEARb1*xq"
    );
    build_table(expressions, 40,
-      "CAPTUREc11m"  + "DATAv11x"     + "LOCALv1&v_v"  + "ACTh11a"
-    + "VALh11v"      + "PATh0*q"      + "REGh0*r"      + "CASTBOOLb01$"
+      "CAPTUREc11m"  + "DATAv11x"     + "LOCALv1&v_v"  + "ACT^11a"
+    + "VAL~11v"      + "PAT|0*q"      + "REGh0*r"      + "CASTBOOLb01$"
     + "CASTNUMn01g"  + "CASTSTRs01!"  + "CASTDATEd01v" + "LENGTHn01t"
-    + "PROPSy01o"    + "PROPVy01o"    + "MKOBJo1&wsv"  + "SLICEt12xt"
+    + "PROPSy01o"    + "PROPVy01o"    + "MKOBJo1&wsv"  + "SLICEt12:#"
     + "CONCATt1*t"   + "SPLITy12@s"   + "JOINs12@y"    + "NOTb1*b"
     + "ANDb1*b"      + "ORb1*b"       + "CASEv2%mvv"   + "FAILf00"
     + "CURPROPe00"   + "MAPy12vy"     + "REDUCEv34vlvy" + "FILTERy12my"
     + "LESSb12vv"    + "LESSEQb12vv"  + "ADDn0*x"      + "MULn0*x"
     + "SUBn22nn"     + "DIVn22nn"     + "MODn22nn"     + "POWn12nn"
-    + "LOGn12nn"     + "ROUNDg02xg"
+    + "LOGn12nn"     + "ROUNDg02;g"
    );
 })();
 
@@ -515,11 +528,18 @@ function isDir(source) {
    return isArr(source) && !escaped(source);
 }
 
+/* Type of a source whose value is known without evaluation: a literal, or
+ * the argument of DATA, which validation treats as the literal it holds.
+ * False for any other directive.
+ */
+function known(source) {
+   return isDir(source)? entry(source, expressions).i == X_DATA && typeOf(source[1]) : typeOf(source);
+}
+
 /* Pre-evaluation type mask of a value-context source. */
 function pre(source) {
-   var type= typeOf(source), def;
-   if (type != T_ARR) return type;
-   if (escaped(source)) return T_ARR;
+   var type= known(source), def;
+   if (type !== false) return type;
    def= entry(source, expressions);
    if (def.i > X_WITH && def.i < X_CAPTURE) fail(INVALID, E_CONTEXT);
    if (def.i == X_LOCAL) {
@@ -533,7 +553,7 @@ function pre(source) {
  * evaluated; only the opcode of a directive argument is inspected.
  */
 function okVal(value, argClass) {
-   return (typeOf(value) & masks[argClass]) && (!isNum(value) || !(argClass == "i" || argClass == "u" || argClass == "j")
+   return (typeOf(value) & masks[argClass]) && (!isNum(value) || !/[iuj:;,]/.test(argClass)
       || (isInt(value) && (argClass != "u" || value >= 0)));
 }
 
@@ -562,7 +582,7 @@ function chk(source, argClass, seqOk) {
    }
    else {
       if (!(pre(source) & masks[argClass])) fail(INVALID, E_TYPE);
-      if (!isDirective && !okVal(type == T_OBJ? {} : type == T_ARR? [] : source, argClass)) fail(INVALID, E_VALUE);
+      if (known(source) == T_NUM && !okVal(isDirective? source[1] : source, argClass)) fail(INVALID, E_VALUE);
    }
 }
 
@@ -581,7 +601,7 @@ function check(expr, def, seqOk) {
  */
 function av(expr, index, argClass) {
    var source= expr[index], value= val(source);
-   lastLit= !(typeOf(source) & (T_ARR | T_OBJ));
+   lastLit= known(source) & T_SCALAR;
    if (!okVal(value, argClass)) fail(RUNTIME, E_TYPE);
    return value;
 }
@@ -594,32 +614,41 @@ function fault(message, literal) {
 /* ---------------------------------------------------------------------------
  * Value context
  */
-function val(source) {
-   var type= typeOf(source), result, i, keyList, metaList, anyMeta;
-   if (type == T_ARR) {
+/* Evaluate a value-context source.  The members of a literal object or
+ * escaped array are each evaluated even after one has failed, so that an
+ * INVALID_GRAFT in any of them is reported in preference to a RUNTIME_ERROR.
+ * The first such failure is then raised, unless keep is set: it then stays
+ * in place of the member's value, and is also left in kept.
+ *
+ * boxed() is val() in a form attempt() can run: it leaves the value in
+ * boxValue and returns true, so that a false value is not taken for a failure.
+ */
+function boxed(source) {
+   boxValue= val(source);
+   return 1;
+}
+
+function val(source, keep) {
+   var type= typeOf(source), isList= type == T_ARR, result, i, keyList, metaList= [], anyMeta, item, failure= 0;
+   if (isList) {
       if (!escaped(source)) return exec(source);
       source= source[0];
-      use(sizeOf(source) + 1, sizeOf(source) * 8 + 32, 1);
-      result= [];
-      metaList= [];
-      for (i= 0; i < sizeOf(source); i++) {
-         result[i]= val(source[i]);
-         if ((metaList[i]= refMeta)) anyMeta= 1;
-      }
-      if (anyMeta) setMetas(result, metaList);
-      refMeta= 0;
-      return result;
    }
    refMeta= 0;
-   if (type == T_OBJ) {
-      keyList= keys(source);
-      use(1, sizeOf(keyList) * 16 + 32, 1);
-      result= {};
-      for (i= 0; i < sizeOf(keyList); i++) set(result, keyList[i], val(get(source, keyList[i])));
-      refMeta= 0;
-      return result;
+   if (!(type & (T_ARR | T_OBJ))) return source;
+   keyList= isList? source : keys(source);
+   use(sizeOf(keyList) + 1, sizeOf(keyList) * 16 + 32, 1);
+   result= isList? [] : {};
+   for (i= 0; i < sizeOf(keyList); i++) {
+      item= attempt(boxed, isList? source[i] : get(source, keyList[i]));
+      if (item && isList && (metaList[i]= refMeta)) anyMeta= 1;
+      set(result, isList? i : keyList[i], item? boxValue : (failure= lastFail));
    }
-   return source;
+   if (anyMeta) setMetas(result, metaList);
+   refMeta= refPath= 0;
+   kept= failure;
+   if (failure && !keep) throw failure;
+   return result;
 }
 
 /* ---------------------------------------------------------------------------
@@ -627,10 +656,8 @@ function val(source) {
  */
 
 /* Append the selector(s) produced by one path argument to keyList. */
-var pathLit;
 function selector(source, keyList, half) {
-   var literal= !(typeOf(source) & (T_ARR | T_OBJ)), value= literal? source : val(source), i, list= isArr(value)? value : [value];
-   if (!literal) pathLit= 0;
+   var literal= known(source) & T_SCALAR, value= val(source), i, list= isArr(value)? value : [value];
    for (i= 0; i < sizeOf(list); i++) {
       value= list[i];
       if (!(isStr(value) || value === false || (isNum(value) && isFinite(value)
@@ -643,7 +670,6 @@ function selector(source, keyList, half) {
 /* Resolve a path-context source to {i: namespace opcode, k: selectors}. */
 function pathOf(source, defaultNs, half) {
    var keyList= [], i, opcode= defaultNs;
-   pathLit= 1;
    if (isArr(source)) {
       opcode= entry(source, expressions).i;
       if (opcode > X_NODE || opcode == X_EX || escaped(source)) fail(INVALID, E_CONTEXT);
@@ -651,7 +677,7 @@ function pathOf(source, defaultNs, half) {
       for (i= 1; i < sizeOf(source); i++) selector(source[i], keyList, half && i == sizeOf(source) - 1);
    }
    else selector(source, keyList, half);
-   return {i: opcode, k: keyList, lit: pathLit};
+   return {i: opcode, k: keyList};
 }
 
 function nsOf(opcode) {
@@ -687,10 +713,14 @@ function fetch(path) {
    return value;
 }
 
-/* Namespace record and absolute selectors for writing a resolved path. */
+/* Namespace record and absolute selectors for writing a resolved path.  The
+ * namespace is known from the opcode of the path argument, so a read-only one
+ * is outside the argument's domain (INVALID_GRAFT).  That the selectors lead
+ * nowhere but the root is only known from inside the reference: RUNTIME_ERROR.
+ */
 function target(path) {
    if (path.i == X_CAP || path.i == X_CONST) fail(INVALID, E_ROOT);
-   if (path.i != X_NODE && !sizeOf(path.k)) fault(E_ROOT, path.lit);
+   if (path.i != X_NODE && !sizeOf(path.k)) fail(RUNTIME, E_ROOT);
    return path.i == X_NODE? {n: nodeNs, k: cellKeys(nodePath).concat(path.k)} : {n: nsOf(path.i), k: path.k};
 }
 
@@ -714,6 +744,7 @@ function attempt(fn, arg1, arg2) {
    }
    catch (x) {
       if (!(x instanceof Failure) || x.c != RUNTIME) throw x;
+      lastFail= x;
       depth= savedDepth; nodeNs= savedNs; nodePath= savedPath; nodeVal= savedVal; tempOver= savedOver; isMode= savedIs; rxMode= savedRx; sink= savedSink;
       if (savedSink) savedSink.length= savedSinkLen;
       capBase= savedBase; matcher= savedMatcher; currentDir= savedDir;
@@ -1029,35 +1060,65 @@ function sameSet(setA, setB) {
 
 /* --- preparation --- */
 
-/* Named options.  A literal object is checked before anything is evaluated
- * (INVALID_GRAFT); the value is then evaluated in full and checked again
- * (RUNTIME_ERROR).  spec maps each permitted key to an argument class.
- * Returns the evaluated value, which the caller inspects if not an object.
+/* Named options.  spec lists the permitted options as "Cname" words, C being
+ * the argument class.  Returns the option values in spec order.  Its d is a
+ * bit mask of the slots whose value was computed, so a caller can tell
+ * whether every option involved in a failed check was literal.
+ *
+ * The properties of a literal object are all checked before any is evaluated
+ * (INVALID_GRAFT), and are then evaluated one at a time.  A RUNTIME_ERROR
+ * from one of them is held: the failure takes the place of the value and is
+ * also returned as e, for the caller to raise with due() once it has checked
+ * the literal options.  A computed object is checked as data (RUNTIME_ERROR).
+ * Options given through DATA are literal but hold no expressions: they are
+ * checked as data too, and every fault in them is INVALID_GRAFT.
+ *
+ * A value which is not an object supplies the option at index scalar, or, as
+ * an array when tuple is given, the slots tuple lists (integers).
  */
-function opts(src, spec) {
-   var keyList, i, key, value, temp;
-   if (typeOf(src) == T_OBJ) {
-      keyList= keys(src);
-      for (i= 0; i < sizeOf(keyList); i++) {
-         key= keyList[i];
-         if (!hasOwn.call(spec, key)) fail(INVALID, E_OPTION);
-         chk(get(src, key), spec[key]);
+function opts(src, spec, scalar, tuple) {
+   var names= spec.split(" "), result= [], source= src, pass, i, j, keyList, value;
+   result.d= known(src)? 0 : -1;
+   for (pass= 0; pass < 2; pass++) {
+      if (pass) {
+         kept= 0;
+         source= val(src, 1);
+         result.e= kept;
+      }
+      if (typeOf(source) == T_OBJ) {
+         keyList= keys(source);
+         for (i= 0; i < sizeOf(keyList); i++) {
+            for (j= sizeOf(names); j-- && names[j].slice(1) != keyList[i];);
+            if (j < 0) fail(result.d < 0? RUNTIME : INVALID, E_OPTION);
+            value= get(source, keyList[i]);
+            if (!pass) {
+               chk(value, names[j].charAt(0));
+               if (isDir(value)) result.d|= 1 << j;
+            }
+            else if (!((result[j]= value) instanceof Failure || okVal(value, names[j].charAt(0))))
+               result.e= result[j]= new Failure(result.d >> j & 1? RUNTIME : INVALID, E_OPTION);
+         }
+      }
+      else if (pass) {
+         if (tuple && isArr(source)) {
+            for (i= 2; i--;) {
+               if (escaped(src) && isDir(src[0][i])) result.d|= 1 << tuple[i];
+               if (sizeOf(source) != 2 || !((result[tuple[i]]= source[i]) instanceof Failure || isInt(source[i])))
+                  fault(E_TYPE, !(result.d >> tuple[i] & 1));
+            }
+         }
+         else if (!okVal(result[scalar]= source, (names[scalar] || "x").charAt(0))) fail(RUNTIME, E_OPTION);
       }
    }
-   value= val(src);
-   lastLit= !isDir(src);
-   if (typeOf(value) == T_OBJ) {
-      keyList= keys(value);
-      for (i= 0; i < sizeOf(keyList); i++) {
-         key= keyList[i];
-         if (!hasOwn.call(spec, key)) fail(RUNTIME, E_OPTION);
-         if (!okVal(get(value, key), spec[key])) fail(RUNTIME, E_OPTION);
-      }
-   }
-   return value;
+   return result;
 }
 
-var groupSpec= {name: "j", prefix: "s", near: "i", "long": "b", exact: "b"};
+/* Raise the failure opts() held, if any. */
+function due(config) {
+   if (config.e) throw config.e;
+}
+
+var groupSpec= "jname sprefix inear blong bexact";
 
 function wild(minimum, maximum) {
    return {t: N_REP, mn: minimum, mx: maximum, i: matcher.i++, pure: 1};
@@ -1071,10 +1132,8 @@ function kids(list, from, tracked) {
 
 /* Evaluate a WITH binding during preparation, keeping a failure as its value. */
 function held(source) {
-   var result= attempt(function() {
-      return [val(source)];
-   });
-   return result? result[0] : new Failure(RUNTIME, "WITH binding failed during preparation");
+   var result= attempt(boxed, source);
+   return result? boxValue : new Failure(RUNTIME, "WITH binding failed during preparation");
 }
 
 /* Literal REP bounds as [min, max], max -1 meaning unbounded.  literal says
@@ -1149,45 +1208,46 @@ function prep(spec, tracked) {
          // SEQ, GROUP, LONG, SHORT, NEAR
          check(spec, def, 1);
          node.t= N_SEQ;
-         config= {};
+         // config is [name, prefix, near, long, exact]
+         config= [];
          i= 1;
-         if (opcode == X_LONG || opcode == X_SHORT) config["long"]= opcode == X_LONG;
+         if (opcode == X_LONG || opcode == X_SHORT) config[3]= opcode == X_LONG;
          else if (opcode == X_NEAR) {
             chk(spec[1], "i");
-            config.near= av(spec, 1, "i");
+            config[2]= av(spec, 1, "i");
             i= 2;
          }
          else if (opcode == X_GROUP) {
             i= 2;
-            value= opts(spec[1], groupSpec);
-            type= typeOf(value);
-            if (type == T_OBJ) config= value;
-            else if (type == T_BOOL) config["long"]= value;
-            else if (type == T_STR || isInt(value)) config.name= value;
-            else if (type != T_NULL) fault(E_OPTION);
+            config= opts(spec[1], groupSpec, 5);
+            value= config[5];
+            if (value === !!value) config[3]= value;
+            else if (isStr(value) || isInt(value)) config[0]= value;
+            else if (value !== undefined) fail(RUNTIME, E_OPTION);
+            due(config);
          }
-         if (owns(config, "exact")) isMode= config.exact;
-         if (owns(config, "name")) {
-            if (!owns(config, "long")) config["long"]= true;
-            if (tracked) node.nm= matcher.p + config.name;
+         if (config[4] !== undefined) isMode= config[4];
+         if (config[0] !== undefined) {
+            if (config[3] === undefined) config[3]= true;
+            if (tracked) node.nm= matcher.p + config[0];
          }
-         if (owns(config, "near")) {
+         if (config[2] !== undefined) {
             if (matcher.q) fail(INVALID, E_CONTEXT);
             matcher.q= 1;
             if (tracked) {
-               node.near= config.near < 0? config.near + matcher.n : config.near;
+               node.near= config[2] < 0? config[2] + matcher.n : config[2];
                matcher.K[0].push({X: node, m: 0});
             }
          }
-         if (tracked && owns(config, "long")) {
-            node.lg= config["long"];
+         if (tracked && config[3] !== undefined) {
+            node.lg= config[3];
             matcher.K[1].push({X: node, m: 1});
          }
          if (node.near !== undefined || node.lg !== undefined) {
             node.key= 1;
             matcher.K[2].push({X: node, m: 2});
          }
-         if (owns(config, "prefix")) matcher.p+= config.prefix;
+         if (config[1] !== undefined) matcher.p+= config[1];
          node.k= kids(spec, i, tracked);
          isMode= savedIs;
          matcher.p= savedPrefix;
@@ -1676,18 +1736,27 @@ function exec(expr) {
    case X_EX:
       temp= macro(expr);
       if (temp.k == X_ACT || temp.k == X_REG) fail(INVALID, E_CONTEXT);
-      result= temp.k == X_VAL? val(temp.b) : !!tryMatch(temp.b, 0);
+      if (temp.k == X_VAL) {
+         // a value macro is transparent to refPath: whatever its body left there stands
+         result= val(temp.b);
+         depth--;
+         currentDir= savedDir;
+         refMeta= 0;
+         return result;
+      }
+      result= !!tryMatch(temp.b, 0);
       break;
    case X_CAP:
    case X_TEMP:
    case X_STASH:
    case X_CONST:
    case X_NODE:
-      result= fetch(pathOf(expr, opcode));
+      result= fetch(value= pathOf(expr, opcode));
       temp= stepArray && getM(stepArray, stepKey);
       depth--;
       currentDir= savedDir;
       refMeta= temp || 0;
+      refPath= value;
       return result;
    case X_CAPTURE:
       result= tryMatch(expr[1], 1);
@@ -1767,7 +1836,7 @@ function exec(expr) {
    }
    depth--;
    currentDir= savedDir;
-   refMeta= 0;
+   refMeta= refPath= 0;
    return result;
 }
 
@@ -1817,12 +1886,12 @@ function fin(result, nonzero) {
    return result;
 }
 
-/* Resolve ofs/len/lim options against a length.  Returns [ofs, lim].
- * literal says the options were all literal, which makes an inconsistency
- * between them INVALID_GRAFT unless a negative alias was involved.
+/* Resolve the [ofs, len, lim] options against a length.  Returns [ofs, lim].
+ * An inconsistency between options which were all literal is INVALID_GRAFT,
+ * unless the length was needed to interpret them.
  */
-function span(config, length, literal) {
-   var ofs= get(config, "ofs"), len= get(config, "len"), lim= get(config, "lim");
+function span(config, length) {
+   var ofs= config[0], len= config[1], lim= config[2], literal= !(config.d & 39);
    if (ofs === undefined && len === undefined && lim === undefined) fault(E_OPTION, literal);
    if (ofs < 0) {
       ofs+= length;
@@ -1844,30 +1913,7 @@ function span(config, length, literal) {
    return [ofs, lim];
 }
 
-/* Is the options source entirely literal for the purposes of span()? */
-function litSpan(source) {
-   var type= typeOf(source);
-   return type == T_OBJ? !(isDir(get(source, "ofs")) || isDir(get(source, "len")) || isDir(get(source, "lim")))
-      : type != T_ARR || (escaped(source) && !isDir(source[0][0]) && !isDir(source[0][1]));
-}
-
-var spanSpec= {ofs: "i", len: "u", lim: "u", path: "y"};
-
-/* Evaluate span options in any of their forms into an options object. */
-function spanOpts(src) {
-   var config= opts(src, spanSpec), type= typeOf(config);
-   if (type == T_NUM) {
-      if (!isInt(config)) fault(E_TYPE);
-      config= {ofs: config};
-   }
-   else if (type == T_ARR) {
-      if (sizeOf(config) != 2 || !isInt(config[0]) || !isInt(config[1])) fault(E_TYPE, litSpan(src));
-      config= config[1] < 0? {ofs: config[0], lim: config[1]} : {ofs: config[0], len: config[1]};
-      config.neg= config.lim !== undefined;
-   }
-   else if (type != T_OBJ) fault(E_OPTION);
-   return config;
-}
+var spanSpec= "iofs ulen ulim ypath #base";
 
 /* Take elements from..to of a string or array. */
 function cut(value, from, to) {
@@ -1884,22 +1930,89 @@ function cut(value, from, to) {
    return result;
 }
 
-function slice(expr) {
-   var src= expr[1], config= spanOpts(src), value, part, type, length;
-   // literal options are checked against each other before the source is evaluated
-   if (litSpan(src) && !config.neg && !(config.ofs < 0)) span(config, 1 / 0, 1);
-   value= sizeOf(expr) > 2? val(expr[2]) : nodeVal;
-   if (value === undefined) fail(RUNTIME, E_PATH);
-   if ((part= get(config, "path")) !== undefined) {
-      value= walk(value, part);
-      if (value === undefined) fail(RUNTIME, E_PATH);
+/* SLICE and SPLICE.  expr[1] is the span configuration; both resolve the
+ * same target: the base (the current node unless given), then the "path"
+ * option below it, which must lead to an existing array or string.
+ *
+ * Reading (SLICE): expr[2], when present, overrides the "base" option.  The
+ * base is an ordinary value, or a VAL macro which is expanded here.  Returns
+ * the selected part.
+ *
+ * Writing (SPLICE, write set): a base must be a VAL macro whose expansion is
+ * a NODE, STASH or TEMP reference, directly or through EX.  exec() leaves the
+ * path of such a result in refPath, and that is the location written to.  A
+ * base that leaves none is a failed value check, RUNTIME_ERROR, not a
+ * validation failure.  expr[2..] are the
+ * replacements, all evaluated before the target changes: one element each
+ * for an array, strings to concatenate for a string.  An array is edited in
+ * place with its SPLIT metadata; a string is stored back as a new value,
+ * which leaves the metadata of the element holding it alone.
+ */
+function slice(expr, write) {
+   var config= opts(expr[1], spanSpec, 0, [0, 5]), alias= config[5], value= nodeVal, ns= nodeNs,
+      keyList= write && cellKeys(nodePath), base, part, type, length, from, to, i, list= [], items= [];
+   // the second tuple element is a length, or when negative a limit counted from the end
+   if (alias < 0) config.d= -1;
+   else if (alias >= 0) config[1]= alias;
+   // literal options are checked against each other before anything else is evaluated
+   if (!(config.d & 39 || config[0] < 0)) span(config, 1 / 0);
+   due(config);
+   base= !write && sizeOf(expr) > 2? av(expr, 2, "#") : config[4];
+   if (base !== undefined) {
+      refPath= 0;
+      value= base instanceof Macro? val(base.b) : base;
+      if (write) {
+         part= refPath;
+         if (!part || part.i == X_CAP || part.i == X_CONST) fail(RUNTIME, E_ROOT);
+         if (part.i == X_NODE) keyList= keyList.concat(part.k);
+         else {
+            ns= nsOf(part.i);
+            keyList= part.k;
+         }
+      }
    }
+   if ((part= config[3]) !== undefined) {
+      value= walk(value, part);
+      keyList= write && keyList.concat(part);
+   }
+   if (value === undefined) fail(RUNTIME, E_PATH);
    type= typeOf(value);
    if (!(type & (T_STR | T_ARR))) fail(RUNTIME, E_TYPE);
    length= type == T_STR? strLen(value) : sizeOf(value);
-   if (config.neg) config.lim+= length;
-   part= span(config, length, litSpan(src) && !config.neg);
-   return cut(value, part[0], part[1]);
+   if (alias < 0) config[2]= alias + length;
+   part= span(config, length);
+   from= part[0];
+   to= part[1];
+   if (!write) return cut(value, from, to);
+   for (i= 2; i < sizeOf(expr); i++) {
+      part= val(expr[i]);
+      list.push(refMeta);
+      // Text must already be a string (a date is not converted).  An element is stored by
+      // deep copy; ns.k is 0 for the input tree, where dates are exported and macros refused.
+      items.push(type != T_STR? copy(part, !ns.k) : isStr(part)? part : fail(RUNTIME, E_TYPE));
+   }
+   if (type == T_STR) {
+      part= cut(value, 0, from) + items.join("") + cut(value, to, length);
+      use(sizeOf(part) / 8 + 1, sizeOf(part) * 2);
+      put(ns, keyList, part, true);
+   }
+   else {
+      // the array itself, cloned if it was shared: the container of a selector below it
+      value= put(ns, keyList.concat([0]), 0, 0, 1);
+      use(length + sizeOf(items), sizeOf(items) * 8);
+      part= metas(value);
+      list= part.slice(0, from).concat(list, part.slice(to));
+      part= value[META] && value[META].o;
+      value.splice.apply(value, [from, to - from].concat(items));
+      setMetas(value, list, part);
+      // the layout changed, so per-index ownership records no longer apply
+      part= ownAt(ns, keyList);
+      if (part && part !== true) {
+         part.a= false;
+         part.c= {};
+      }
+   }
+   sync();
 }
 
 /* Decide membership of a code point in the set described by a CHARS
@@ -2144,30 +2257,20 @@ function numStr(value) {
 }
 
 var roundModes= ["DOWN", "HALF_UP", "HALF_EVEN", "CEILING", "FLOOR", "UP"], roundAs= ["NUM", "INT", "STR", "SIG"];
-var roundSpec= {mode: "j", at: "i", shift: "i", as: "j"};
+var roundSpec= "jmode iat ishift jas";
 
 function round(expr) {
-   var src= expr[1], options, value, parsed, mode= 1, at= 0, as, i, count, digits, exponent, position, first, rest, kept, roundUp, result, literal, isString;
-   function pick(name, list, dflt) {
-      var option= get(options, name), j;
+   var options= sizeOf(expr) > 1? opts(expr[1], roundSpec, 2) : [], value, parsed, mode, at= options[1] || 0, as, i, count, digits, exponent, position, first, rest, kept, roundUp, result, literal, isString;
+   function pick(index, list, dflt) {
+      var option= options[index], j;
       if (option === undefined) return dflt;
       for (j= sizeOf(list); j-- && option !== j && option !== list[j];);
-      if (j < 0) fault(E_VALUE, typeOf(src) == T_OBJ && !isDir(get(src, name)));
+      if (j < 0) fault(E_VALUE, !(options.d & 1 << index));
       return j;
    }
-   if (sizeOf(expr) > 1 && !isDir(src) && typeOf(src) != T_OBJ) chk(src, "i");
-   if (typeOf(src) == T_OBJ) {
-      // literal option values are checked before anything is evaluated
-      options= src;
-      if (!isDir(get(src, "mode"))) pick("mode", roundModes, 1);
-      if (!isDir(get(src, "as"))) pick("as", roundAs, 0);
-   }
-   options= sizeOf(expr) > 1? opts(src, roundSpec) : {};
-   if (isInt(options)) options= {shift: options};
-   else if (typeOf(options) != T_OBJ) fault(E_OPTION);
-   mode= pick("mode", roundModes, 1);
-   as= pick("as", roundAs, -1);
-   at= get(options, "at") || 0;
+   mode= pick(0, roundModes, 1);
+   as= pick(3, roundAs, -1);
+   due(options);
    value= operand(expr, 2, "g");
    literal= lastLit;
    isString= isStr(value);
@@ -2175,7 +2278,7 @@ function round(expr) {
    parsed= dec(isString? value : String(value));
    if (!parsed) fault(E_TYPE, literal);
    digits= parsed.d;
-   exponent= parsed.x + (get(options, "shift") || 0);
+   exponent= parsed.x + (options[2] || 0);
    position= -at;
    use(sizeOf(digits));
    if (exponent < position) {
@@ -2195,7 +2298,7 @@ function round(expr) {
       exponent= position;
    }
    // the precision of the result: the coarser of the input's and the rounding position
-   count= parsed.p + (get(options, "shift") || 0);
+   count= parsed.p + (options[2] || 0);
    if (count < position) count= position;
    result= parsed.n? "-" : "";
    if (as < 2) {
@@ -2554,33 +2657,18 @@ function concatArrays(arrays) {
 /* ---------------------------------------------------------------------------
  * SPLIT, JOIN, ATSPLIT
  */
-var splitOpts= {sep: "?", element: "h", "default": "s", keep: "s", ltrim: "?", rtrim: "?", trim: "?", discard: "b"};
-
-/* Validate a split specification value; literal selects the error code. */
-function splitCheck(config, literal) {
-   var key, value;
-   if (get(config, "keep") !== undefined && !/^[<>@]$/.test(config.keep)) fault(E_OPTION, literal && !isDir(config.keep));
-   if (owns(config, "trim") && (owns(config, "ltrim") || owns(config, "rtrim"))) fault(E_OPTION, literal);
-}
+var splitOpts= "?sep helement sdefault skeep ?ltrim ?rtrim ?trim bdiscard";
 
 /* Evaluate a split specification into {sep, element, def, keep, lt, rt, discard}. */
 function splitSpec(src) {
-   var literal= typeOf(src) == T_OBJ, config, type, key, value;
-   if (literal) splitCheck(src, 1);
-   config= opts(src, splitOpts);
-   type= typeOf(config);
-   if (type & (T_STR | T_MAC)) config= {sep: config};
-   else if (type != T_OBJ) fault(E_OPTION);
-   else splitCheck(config, 0);
-   for (key in splitOpts) {
-      value= get(config, key);
-      if (value instanceof Macro && value.k != X_REG) fail(RUNTIME, E_CONTEXT);
-   }
-   if (get(config, "sep") === undefined) fault(E_OPTION, literal);
-   value= get(config, "trim");
-   return {sep: config.sep, element: get(config, "element"), def: get(config, "default"), keep: get(config, "keep"),
-      lt: value !== undefined? value : get(config, "ltrim"), rt: value !== undefined? value : get(config, "rtrim"),
-      discard: get(config, "discard"), lit: literal};
+   var config= opts(src, splitOpts, 0), literal= config.d >= 0, value= config[6];
+   if (config[3] !== undefined && !/^[<>@]$/.test(config[3])) fault(E_OPTION, !(config.d & 8));
+   if (value !== undefined && (config[4] !== undefined || config[5] !== undefined)) fault(E_OPTION, literal);
+   due(config);
+   if (config[0] === undefined) fault(E_OPTION, literal);
+   return {sep: config[0], element: config[1], def: config[2], keep: config[3],
+      lt: value !== undefined? value : config[4], rt: value !== undefined? value : config[5],
+      discard: config[7], lit: literal};
 }
 
 function codes(str) {
@@ -2869,7 +2957,8 @@ function act(action) {
       break;
    case A_CALL:
       item= fetch(pathOf(action[1], X_CONST));
-      if (!(item instanceof Macro) || item.k != X_ACT) fail(RUNTIME, E_TYPE);
+      // a value which is not a macro is a bad operand; a macro of another kind is misplaced
+      if (!(item instanceof Macro) || item.k != X_ACT) fail(item instanceof Macro? INVALID : RUNTIME, E_TYPE);
       savedOuter= stashNs;
       stashNs= new Ns(shallow(savedOuter.v), K_STASH, savedOuter.o === true? true : {a: savedOuter.o.a, c: shallow(savedOuter.o.c)});
       temp= {};
@@ -2947,7 +3036,7 @@ function move(action) {
          item= 0;
          if (srcPath) {
             place= target(srcPath);
-            if (!sizeOf(place.k) && (place.n.k || srcPath.i != X_NODE)) fault(E_ROOT, srcPath.lit);
+            if (!sizeOf(place.k) && (place.n.k || srcPath.i != X_NODE)) fail(RUNTIME, E_ROOT);
             value= readPath(srcPath);
             if (value === undefined) fail(RUNTIME, E_PATH);
             if (dstPath) target(dstPath);
@@ -2976,8 +3065,8 @@ function move(action) {
                pending(container).q.push([key, value, item]);
             }
             else {
-               if (!sizeOf(place.k) && place.n.k) fault(E_ROOT, dstPath.lit);
-               if (special && place.n.k == K_NODE && typeOf(value) & (T_ARR | T_OBJ | T_DATE | T_MAC)) {
+               if (!sizeOf(place.k) && place.n.k) fail(RUNTIME, E_ROOT);
+               if (special && place.n.k == K_NODE && typeOf(value) > T_STR) {
                   value= copy(value, 1);
                   own= true;
                }
@@ -3049,59 +3138,9 @@ function ownNode(ns, keyList) {
    return ownAt(ns, keyList);
 }
 
-/* SPLICE: replace a span of an array in place. */
-function splice(action) {
-   var length= sizeOf(action), path= pathOf(action[1], X_NODE), src= action[2], options, dest, value, i, arrayLength, from, to, arr, replacements= [], keyList, literal= litSpan(src), ownRecord, list;
-   options= opts(src, spanSpec);
-   dest= target(path);
-   keyList= dest.k;
-   if (isNum(options)) {
-      if (!isInt(options)) fault(E_TYPE);
-      if (!sizeOf(path.k)) fault(E_ROOT, path.lit && !isDir(src));
-      arr= walk(dest.n.v, keyList.slice(0, -1));
-      if (!isArr(arr)) fail(RUNTIME, E_TYPE);
-      arrayLength= sizeOf(arr);
-      from= keyList[sizeOf(keyList) - 1];
-      if (from === false) from= arrayLength;
-      if (!isNum(from)) fail(RUNTIME, E_TYPE);
-      if (from < 0) from+= arrayLength;
-      to= options < 0? arrayLength + options : from + options;
-      if (from < 0 || from > arrayLength || to < from || to > arrayLength) fail(RUNTIME, E_VALUE);
-      keyList= keyList.slice(0, -1);
-   }
-   else if (typeOf(options) == T_OBJ) {
-      if (owns(options, "path")) keyList= keyList.concat(options.path);
-      arr= walk(dest.n.v, keyList);
-      if (!isArr(arr)) fail(RUNTIME, E_TYPE);
-      arrayLength= sizeOf(arr);
-      value= span(options, arrayLength, literal);
-      from= value[0];
-      to= value[1];
-   }
-   else fault(E_OPTION);
-   list= [];
-   for (i= 3; i < length; i++) {
-      replacements.push(copy(val(action[i]), dest.n.k == K_NODE));
-      list.push(refMeta);
-   }
-   arr= put(dest.n, keyList.concat([0]), 0, 0, 1);
-   use(arrayLength + sizeOf(replacements), sizeOf(replacements) * 8);
-   value= metas(arr);
-   list= value.slice(0, from).concat(list, value.slice(to));
-   value= arr[META] && arr[META].o;
-   arr.splice.apply(arr, [from, to - from].concat(replacements));
-   setMetas(arr, list, value);
-   ownRecord= ownAt(dest.n, keyList);
-   if (ownRecord && ownRecord !== true) {
-      ownRecord.a= false;
-      ownRecord.c= {};
-   }
-   sync();
-}
-
 function actMore(action, opcode, length) {
    if (opcode == A_MOVE) move(action);
-   else if (opcode == A_SPLICE) splice(action);
+   else if (opcode == A_SPLICE) slice(action, 1);
    else atsplit(action);
 }
 

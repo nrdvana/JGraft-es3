@@ -15,7 +15,7 @@ TAP(function(t) {
      if(r==3)return ['REP'];
      if(r==4)return pick([['START'],['END'],['REP',rnd(3)],['REP',rnd(2),pick([-1,0,1,2,3])]]);
      if(r<7){a=['SEQ'];for(i=rnd(3);i--;)a.push(gen(d-1,inNear));return a}
-     if(r<11){k=rnd(inNear?4:7);cfg=k==0?null:k==1?'g'+(nm++):k==2?{name:'g'+(nm++),long:false}:k==3?rnd(2)==1:k==4?{near:rnd(7)-2}:k==5?{name:'g'+(nm++),near:rnd(6)-1}:{name:'g'+(nm++),near:rnd(5),long:false};
+     if(r<11){k=rnd(inNear?4:7);cfg=k==0?{}:k==1?'g'+(nm++):k==2?{name:'g'+(nm++),long:false}:k==3?rnd(2)==1:k==4?{near:rnd(7)-2}:k==5?{name:'g'+(nm++),near:rnd(6)-1}:{name:'g'+(nm++),near:rnd(5),long:false};
         a=['GROUP',cfg];for(i=rnd(3)+ (rnd(4)?1:0);i--;)a.push(gen(d-1,inNear||k>3));return a}
      if(r==11){a=['ANY'];for(i=rnd(2)+1;i--;)a.push(gen(d-1,inNear));return a}
      if(r==12){a=['ALL'];for(i=rnd(2)+1;i--;)a.push(gen(d-1,inNear));return a}
