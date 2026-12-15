@@ -128,8 +128,8 @@ TAP(function(t) {
    });
 
    t.subtest('HTML TODO state', function(t) {
-      if (typeof document === 'undefined') {
-         t.plan(0, 'Browser DOM only');
+      if (typeof document === 'undefined' || !document.querySelector) {
+         t.plan(0, 'Browser DOM with querySelector only');
          return;
       }
       var result= capture(function(t) {
@@ -196,7 +196,17 @@ TAP(function(t) {
       t.ok(!TAP.deep_compare(/a/i, /a/), 'regular expression flags participate in comparison');
       t.is(TAP.format(new Date(123)), 'Date(123)', 'Date diagnostics do not erase their type');
       t.is(TAP.format({a:undefined,b:NaN}), '{"a": undefined, "b": NaN}', 'undefined and nonfinite numbers stay visible');
-      var old= {}, newer= {};
+      var calls= 0, old= {toJSON:function(){calls++;return 'hidden';},data:1};
+      TAP.format(old);
+      t.is(calls, 0, 'formatting does not call toJSON');
+   });
+
+   t.subtest('property descriptors', function(t) {
+      if (!Object.defineProperty) {
+         t.plan(0, 'requires Object.defineProperty');
+         return;
+      }
+      var old= {}, newer= {}, result;
       Object.defineProperty(old, '__proto__', {value:1, enumerable:true});
       Object.defineProperty(newer, '__proto__', {value:2, enumerable:true});
       result= capture(function(test) { test.noteDifferences(old, newer); });
@@ -209,9 +219,6 @@ TAP(function(t) {
       t.ok(TAP.deep_compare(old, newer), 'identical accessors compare without execution');
       t.ok(/Accessor get/.test(TAP.format(old)), 'formatting identifies accessors');
       t.is(calls, 0, 'comparison and formatting never call getters');
-      old= {toJSON:function(){calls++;return 'hidden';},data:1};
-      TAP.format(old);
-      t.is(calls, 0, 'formatting does not call toJSON');
    });
 
    t.subtest('cyclic, deep, and bounded diagnostics', function(t) {

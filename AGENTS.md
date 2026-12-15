@@ -173,13 +173,20 @@ sequential TAP subtests. Engine names are resolved through PATH, so prepend a le
 engine's bin directory to select its version. TESTJS_TIMEOUT is a per-engine wall-clock
 limit in milliseconds (default 10000), enforced by Perl even for synchronous loops.
 
+`TESTJS=opera prove` runs the suite in Opera 9.23 on a virtual display, as the stand-in for
+the oldest device browsers. It is never chosen by default and is not part of `all`: it needs
+the development image (Xvfb and the `opera` wrapper), starts a browser per test file, and
+reports an uncaught error in a test file as a timeout because that browser has no
+`window.onerror`. Raise TESTJS_TIMEOUT for it. JGraft does not load there at present; see
+"The Opera engine" in IMPLEMENTATION.md.
+
 Most .t files are JavaScript with a one-line Perl preamble:
 
     //; use lib do { (my $x= __FILE__) =~ s{[^/]+\z}{lib}; $x }; use TestJGraft -load => '../src/JGraft.js';
 
 The -load option accepts a filename or array of filenames relative to the test. The
-Perl wrapper t/lib/TestJGraft.pm launches t/lib/run-node.js or t/lib/run-phantomjs.js,
-preloads tap.js and TestJGraft.js, and executes original files to preserve filenames
+Perl wrapper t/lib/TestJGraft.pm launches t/lib/run-node.js, t/lib/run-phantomjs.js or
+t/lib/run-opera.pl, preloads tap.js and TestJGraft.js, and executes original files to preserve filenames
 and line numbers. Shared helpers live in TestJGraft.js; these are private project
 utilities without a stable API. Plain Perl tests also work.
 

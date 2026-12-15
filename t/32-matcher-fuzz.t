@@ -6,6 +6,8 @@
 // literally (position, length, then earliest start, in pre-order).  The captures
 // must agree.
 TAP(function(t) {
+   // the oracle uses ES5 array methods, which Opera 9 does not have
+   if (!Array.prototype.forEach) TestJGraftShim.installArrayMethods();
    var seed;
    function rnd(n) { seed= seed * 16807 % 2147483647; return Math.floor(seed / 2147483647 * n); }
    function pick(a){return a[rnd(a.length)]}
@@ -58,7 +60,7 @@ TAP(function(t) {
    function dedupe(l){var s={},r=[];l.forEach(function(m){var k=m.e+JSON.stringify(Object.keys(m.as).sort().map(function(x){return[x,m.as[x]]}));if(!s[k]){s[k]=1;r.push(m)}});if(r.length>20000)throw{big:1};return r}
    function number(e,tr){ // assign ids to tracked keyed groups in preorder
      var i,c;if(!isDir(e))return;
-     if(e[0]=='GROUP'||e[0]=='NEAR'){c=cfgOf(e);if(tr&&(c.near!==undefined||c.long!==undefined)){Object.defineProperty(e,'__id',{value:groups.length,enumerable:false,configurable:true});groups.push({c:c})}}
+     if(e[0]=='GROUP'||e[0]=='NEAR'){c=cfgOf(e);if(tr&&(c.near!==undefined||c.long!==undefined)){if(Object.defineProperty)Object.defineProperty(e,'__id',{value:groups.length,enumerable:false,configurable:true});else e.__id=groups.length;groups.push({c:c})}}
      var sub=tr&&(e[0]=='SEQ'||e[0]=='GROUP'||e[0]=='NEAR'||e[0]=='ALL');
      for(i=1;i<e.length;i++)if(!(i==1&&(e[0]=='GROUP'||e[0]=='NEAR'))&&!(e[0]=='REP'&&i<3))number(e[i],sub)}
    function oracle(pat,a,is){arr=a;n=a.length;groups=[];var root=['SEQ'].concat(pat);number(root,true);

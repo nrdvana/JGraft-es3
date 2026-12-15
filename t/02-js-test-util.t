@@ -5,7 +5,8 @@ TAP(function(t) {
       var namespace= TestJGraft, reader= TestJGraft.readFile;
       // Re-evaluation must extend the host namespace without replacing its
       // filesystem bridge (or its browser HTTP reader).
-      (0, eval)(reader('lib/TestJGraft.js'));
+      // Not an indirect eval, which Opera 9 refuses.
+      new Function(reader('lib/TestJGraft.js'))();
       t.ok(TestJGraft === namespace, 'preserves the namespace object');
       t.ok(TestJGraft.readFile === reader, 'preserves the installed file reader');
       t.is(typeof TestJGraft.runConformanceTests, 'function', 'exports the descriptive runner name');
@@ -248,6 +249,10 @@ TAP(function(t) {
       t.ok(/# Case purpose/.test(result.text) && /# Collection purpose/.test(result.text),'TODO failures also report their descriptions');
       t.ok(/Conformance total: 4 cases; 0 passed, 0 failed, 0 skipped, 1 TODO failed, 3 TODO passed/.test(result.text),
          'TODO totals count each nested leaf exactly once');
+      if (!Object.defineProperty) {
+         t.note('throwing input getters not tested: requires Object.defineProperty');
+         return;
+      }
       var input= {};
       Object.defineProperty(input,'x',{enumerable:true,get:function(){throw new Error('snapshot failure');}});
       suite= {version:1,name:'Throwing suite',desc:'Throwing collection purpose',tests:[
@@ -346,6 +351,10 @@ TAP(function(t) {
       }
    });
    t.subtest('descriptor-backed prototype properties', function(t) {
+      if (!Object.defineProperty) {
+         t.plan(0, 'requires Object.defineProperty');
+         return;
+      }
       function object(value) {
          var result= {};
          Object.defineProperty(result, '__proto__', {value:value, enumerable:true, configurable:true});
@@ -385,6 +394,10 @@ TAP(function(t) {
       try {new JGraft(['JGRAFT',{v:1}],{limits:{ops:0}}).apply(null);} catch (caughtLimit) {error=caughtLimit;}
       text= notes(function(test) {TestJGraft.noteError(test,error);});
       t.ok(/resource: "ops"/.test(text) && /"ops": 0/.test(text), 'resource errors show the exhausted counter and its budget');
+      if (!Object.defineProperty) {
+         t.note('input getters not tested: requires Object.defineProperty');
+         return;
+      }
       var calls= 0, accessorInput= {};
       Object.defineProperty(accessorInput,'x',{get:function(){calls++;throw new Error('must not run');},enumerable:true});
       text= notes(function(test) {TestJGraft.noteError(test,{code:'CUSTOM',inputPath:['x']},{input:accessorInput});});

@@ -11,13 +11,17 @@ use Time::HiRes qw(time sleep);
 
 # Keep engine order stable in reports, regardless of completion order.
 my @engines= qw(phantomjs node);
+# Engines which are only used when named: not a default, and not part of "all".
+# opera needs a display server and starts a browser per test (see run-opera.pl).
+my @optional= qw(opera);
 
 # Tests are JavaScript files whose first line is also a Perl program:
 # //; use lib do { (my $x= __FILE__) =~ s{[^/]+\z}{lib}; $x }; use TestJGraft;
 # import runs the original file and exits before Perl parses the JavaScript.
 # -load accepts a filename or array of filenames, relative to the test file.
-# TESTJS selects phantomjs, node, or all. By default, use the first installed
-# engine in that order. TESTJS_TIMEOUT is a per-engine wall-clock limit in ms,
+# TESTJS selects phantomjs, node, opera, or all (phantomjs and node). By
+# default, use the first installed of phantomjs and node.
+# TESTJS_TIMEOUT is a per-engine wall-clock limit in ms,
 # including startup and synchronous code. TESTJS_SUBTESTS selects named
 # subtest callbacks with a JavaScript regex; unmatched groups retain SKIP plans.
 sub import {
@@ -48,7 +52,9 @@ sub start_engine {
    if (!$pid) {
       open STDERR, '>&', STDOUT or _exit(127);
       no warnings 'exec';
-      exec {$engine} $engine, @scripts;
+      # An engine without a JavaScript entrypoint is driven by a Perl one.
+      my @command= -f "$scripts[0].pl"? ($^X, "$scripts[0].pl") : ($engine, "$scripts[0].js");
+      exec {$command[0]} @command, @scripts[1 .. $#scripts];
       print "# Cannot start $engine: $!\n";
       _exit(127);
    }
@@ -147,14 +153,14 @@ sub run_test {
       } @engines;
       defined $mode or die "TestJGraft requires phantomjs or node installed in PATH\n";
    }
-   $mode eq 'all' || grep { $_ eq $mode } @engines
-      or die "Unknown TESTJS engine '$mode' (expected @engines or all)\n";
+   $mode eq 'all' || grep { $_ eq $mode } @engines, @optional
+      or die "Unknown TESTJS engine '$mode' (expected @engines @optional or all)\n";
    my $timeout= defined $ENV{TESTJS_TIMEOUT}? $ENV{TESTJS_TIMEOUT} : 10000;
    $timeout =~ /\A[1-9][0-9]*\z/ or die "TESTJS_TIMEOUT must be a positive integer\n";
    my @filters= defined $ENV{TESTJS_SUBTESTS} && length $ENV{TESTJS_SUBTESTS}
       ? ("--subtests=$ENV{TESTJS_SUBTESTS}") : ();
    my @runs= map {
-      start_engine($_, $timeout, "$lib/run-$_.js", "--timeout=$timeout", @filters,
+      start_engine($_, $timeout, "$lib/run-$_", "--timeout=$timeout", @filters,
          "$lib/tap.js", "$lib/TestJGraft.js", @load, $file);
    } $mode eq 'all'? @engines : ($mode);
    collect_engines($timeout, @runs);

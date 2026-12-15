@@ -785,6 +785,8 @@ where the fixtures require it.
 | --- | --- |
 | `t/00`–`t/04` | The harness itself (loader, Perl and JS helpers, server, TAP) |
 | `t/05-conformance-inventory.t` | Every fixture file has a runner |
+| `t/06-browser-runner.t` | `run-opera.pl` end to end, with PhantomJS standing in for the browser |
+| `t/07-es3-shim.t` | The ES5 stand-ins in `t/lib/es3-shim.js`, compared with the natives |
 | `t/10-api.t` | Constructor, `apply`, counts, error fields |
 | `t/20-NN-*.t` | One runner per fixture file `NN` |
 | `t/30-ownership.t` | Hand-written copy-on-write cases; the input must not change |
@@ -859,6 +861,42 @@ partial output.
     one on PhantomJS 1.9.2 and Node 0.10.48, and the same on Node 20.
   * `JGRAFT_JS=/path/to/build.js prove` runs the whole suite against another
     build (preprocessed, checked or minified) in place of `src/JGraft.js`.
+  * Opera 9.23 is at `/usr/local/bin/opera` in the development image;
+    `TESTJS=opera prove` uses it. See below.
+
+### The Opera engine
+
+Opera 9 cannot be driven from outside, so `t/lib/run-opera.pl` serves the test
+as a page on a random localhost port, opens it in a new Opera profile on its
+own Xvfb, and the page posts its TAP stream back. The comments in that file
+describe the design, cleanup, and the `TESTJS_OPERA`, `TESTJS_DISPLAY` and
+`TESTJS_SCREEN` variables. Loaded before `tap.js`:
+
+  * `es3-shim.js` supplies `Array.isArray`, `Object.keys`, `JSON` and
+    `Date.prototype.toISOString` where missing, so the library sees them too.
+    `installArrayMethods` is separate, and only `t/32` calls it.
+  * `browser-client.js` collects `console.log` and supplies `readFile`.
+
+The engine, with `run-opera.pl` and these two files, came from
+`../ui/rtable/t`. Fixes to the shared parts belong in both copies.
+
+**The library does not load in Opera 9.23.** Its parser rejects the regex
+literal in the `A_RAISE` case of `act` as a syntax error. `new RegExp` accepts
+the same pattern, and any two of its alternatives parse as a literal; length
+is not the cause. The conformance runners therefore fail with "JGraft library
+is not loaded". Changing only that expression, in a scratch build used through
+`JGRAFT_JS`, lets everything pass except:
+
+  * `t/20-04`, 3 cases (PROPS, PROPV, MKOBJ): when an object has both the
+    names `""` and `"\u0000"`, Opera's `for-in` lists only one of them.
+  * `t/20-91`, "Repeated string doubling": the browser crashes, which ends the
+    file. Opera also hangs when a plain script doubles a string past 2^21
+    characters, well below the default `mem` limit. "Repeated array doubling"
+    passes but needs over 60 seconds, as large arrays get disproportionately
+    slow. The other ten cases pass when selected one at a time.
+
+With that build `t/02` (17s) and `t/20-91` need more than the default timeout,
+and `t/20-90` comes close to it.
 
 ## Legacy findings
 
@@ -900,6 +938,10 @@ established. It measured 43,208 bytes minified / 16,858 gzip and passed its
   * `/$/` accepts a trailing newline; use `(?![\s\S])` for an absolute end.
   * Default `sort` is UTF-16 order; PROPS needs codepoint order for astral
     characters versus U+E000–U+FFFF.
+  * Opera 9.23 has no property descriptors, `Object.getPrototypeOf` or ES5
+    array methods. It refuses indirect eval, `addEventListener` needs its third
+    argument, and evaluating an object literal can lose a `"\u0000"` property.
+    A second synchronous request for the URL of a file over about 100KB hangs.
   * Node 0.10 `vm` wants the filename as a string, and neither legacy engine
     reports syntax-error locations; the runners have fallbacks with regression
     tests in `t/01`.

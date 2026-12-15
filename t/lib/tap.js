@@ -93,7 +93,7 @@
                this.output_el.addEventListener('click', function(ev) {
                   el.classList.toggle('collapse')
                   ev.stopPropagation()
-               });
+               }, false); // Opera 9 requires the third argument
                parent.output_el.appendChild(el)
             }
          }
@@ -105,7 +105,7 @@
             this.run(code) // Node.js mode
          else {// Wait for DOM to load
             var self= this;
-            document.addEventListener('DOMContentLoaded', function() { self.run(code) })
+            document.addEventListener('DOMContentLoaded', function() { self.run(code) }, false)
          }
       }
 
@@ -536,7 +536,7 @@
          if (document.readyState === 'interactive' || document.readyState == 'complete')
             attach_global()
          else
-            document.addEventListener('DOMContentLoaded', attach_global)
+            document.addEventListener('DOMContentLoaded', attach_global, false)
       }
    }
 })()

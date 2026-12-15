@@ -317,7 +317,8 @@ function conformanceSummary(root) {
          counts[0]+= i;
          counts[category]+= i;
       } else {
-         for (i= 0; i < test.results.length; i++) collect(test.results[i], todo, counts);
+         // a plain assertion in a suite (a failure to run it) has no results
+         for (i= 0; test.results && i < test.results.length; i++) collect(test.results[i], todo, counts);
          if (test._jgraftCaseCount !== undefined) {
             i= test._jgraftCaseCount - (counts[0] - before);
             counts[0]+= i;
@@ -392,7 +393,12 @@ function runConformanceTests(t, source, apply) {
       t._jgraftSuite= true;
       t._jgraftDescription= suite.desc;
       t._jgraftCaseCount= count;
-      if (!apply && (typeof global.JGraft !== "function" || typeof global.JGraft.prototype.apply !== "function")) {
+      // An engine which cannot parse the library must not pass by skipping it all.
+      if (!apply && typeof global.JGraft !== "function") {
+         t.fail("JGraft library is not loaded");
+         return;
+      }
+      if (!apply && typeof global.JGraft.prototype.apply !== "function") {
          t.plan(0, "JGraft.prototype.apply is not implemented");
          return;
       }
