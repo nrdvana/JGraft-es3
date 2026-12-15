@@ -59,7 +59,7 @@ var A_JGRAFT= -1, A_RAISE= 0, A_AT= 1, A_ATSPLIT= 2, A_MATCH= 3, A_IF= 4, A_COPY
  */
 var K_NODE= 0, K_CONST= 1, K_STASH= 2, K_TEMP= 3, K_CAP= 4;
 
-var defaults= {mem: 67108864, ops: 4000000, new_obj: 1000000, depth: 200};
+var defaults= {mem: 4194304, ops: 4000000, new_obj: 1000000, depth: 200};
 
 /* ---------------------------------------------------------------------------
  * Execution state.  Only one graft runs at a time, so this is module-global.
@@ -183,7 +183,10 @@ function del(object, key) {
 /* Own enumerable keys, in host order. */
 function keys(object) {
    var result= [], key;
-   for (key in object) if (owns(object, key)) result.push(key);
+   // Opera 9 for-in lists only one of "" and "\0"; every other name is > "\0".
+   for (key in object) if (key > "\0" && owns(object, key)) result.push(key);
+   if (owns(object, "")) result.push("");
+   if (owns(object, "\0")) result.push("\0");
    use(sizeOf(result));
    return result;
 }
@@ -2909,7 +2912,8 @@ function act(action) {
       for (i= 0; i < 3 && value !== i && value !== levels[i]; i++);
       if (i > 2) fail(INVALID, E_VALUE);
       item= av(action, 2, "s");
-      if (/[\x00-\x1f\x7f-\x9f\ufdd0-\ufdef\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?:[^\ud800-\udbff]|^)[\udc00-\udfff]|[\ud83f\ud87f\ud8bf\ud8ff\ud93f\ud97f\ud9bf\ud9ff\uda3f\uda7f\udabf\udaff\udb3f\udb7f\udbbf\udbff][\udffe\udfff]/.test(item))
+      // Opera 9 rejects this literal unless the (?:^|...) alternative comes first.
+      if (/(?:^|[^\ud800-\udbff])[\udc00-\udfff]|[\x00-\x1f\x7f-\x9f\ufdd0-\ufdef\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|[\ud83f\ud87f\ud8bf\ud8ff\ud93f\ud97f\ud9bf\ud9ff\uda3f\uda7f\udabf\udaff\udb3f\udb7f\udbbf\udbff][\udffe\udfff]/.test(item))
          fault(E_VALUE);
       temp= {level: levels[i], message: item};
       if (length > 3) temp.data= copy(val(action[3]), 1);

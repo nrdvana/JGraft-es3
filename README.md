@@ -271,7 +271,7 @@ safely, every application is bounded by four counters:
 | Counter | Meaning | Default |
 | --- | --- | --- |
 | `ops` | Work units: evaluation steps, iteration, copying, comparison | 4,000,000 |
-| `mem` | Estimated bytes allocated, with no credit for memory released | 67,108,864 |
+| `mem` | Estimated bytes allocated, with no credit for memory released | 4,194,304 |
 | `new_obj` | Objects and arrays created, including internal bookkeeping | 1,000,000 |
 | `depth` | Nesting of actions, expressions, matches and copied data | 200 |
 
@@ -292,7 +292,9 @@ catch (e) {
 These are accounting units rather than measurements, and the exact totals may
 change between versions of the library. To choose limits for your application,
 apply representative grafts and read `graft.counts` afterward; `depth` there is
-the peak, and the others are totals. If the engine's own call stack overflows
+the peak, and the others are totals. The default `mem` is small enough for old
+browsers (Opera 9 hangs on strings of a few megabytes); raise it if your engine
+and data need more. If the engine's own call stack overflows
 before the `depth` limit is reached, that is also reported as a
 `RESOURCE_LIMIT` for `depth`.
 

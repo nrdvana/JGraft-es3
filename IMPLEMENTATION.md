@@ -8,8 +8,9 @@ Agent-facing notes for the rewrite of `src/JGraft.js` against the current
 
 `src/JGraft.js` is a complete rewrite, current to spec `b874c1a`. All 3,520 conformance
 cases pass (`lazy` expectations) on PhantomJS 1.9.2, Node 0.10.48 and current
-Node, in both source and minified form. Minified size is 37,843 bytes (17,354
-gzipped), or 37,477 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
+Node, in both source and minified form, and in Opera 9.23 (see
+[The Opera engine](#the-opera-engine)). Minified size is 37,896 bytes (17,368
+gzipped), or 37,531 with the switch preprocessor, with the Terser command under [Engines and build](#engines-and-build),
 after two size passes (it was 43,737 before the first). The previous implementation is in Git history
 (`src/JGraft.js` before the rewrite).
 
@@ -547,9 +548,11 @@ string length for comparisons and CONCAT, interval count for set operations,
 one per leaf test. Depth is incremented by the dispatcher, by `match`, by
 macro expansion and by array-match preparation. ROUND and CASTSTR compute the
 output length arithmetically and charge it before building any string, so
-file 91's 1e14-digit cases fail at once. Defaults: ops 4,000,000, mem 64 MB,
+file 91's 1e14-digit cases fail at once. Defaults: ops 4,000,000, mem 4 MiB,
 new_obj 1,000,000, depth 200. The largest passing fixture uses 132,000 ops,
-173 KB and 2,055 objects; file 91 stops in under 0.2 s per case.
+173,408 bytes of mem (a 400-NEAR MATCH; the 2,048-pair MOVEs are next at
+115 KB) and 2,055 objects. mem was lowered from 64 MiB for Opera 9, which
+hangs on strings past 2^21 characters; file 91 stops in under 0.2 s per case.
 
 ### Array metadata
 
@@ -880,23 +883,24 @@ describe the design, cleanup, and the `TESTJS_OPERA`, `TESTJS_DISPLAY` and
 The engine, with `run-opera.pl` and these two files, came from
 `../ui/rtable/t`. Fixes to the shared parts belong in both copies.
 
-**The library does not load in Opera 9.23.** Its parser rejects the regex
-literal in the `A_RAISE` case of `act` as a syntax error. `new RegExp` accepts
-the same pattern, and any two of its alternatives parse as a literal; length
-is not the cause. The conformance runners therefore fail with "JGraft library
-is not loaded". Changing only that expression, in a scratch build used through
-`JGRAFT_JS`, lets everything pass except:
+The whole suite passes in Opera 9.23 with `TESTJS_TIMEOUT=60000` (about 45 s
+in all; `t/02` alone takes 17 s, and `t/20-90` is close to the default 10 s).
+Three engine defects shaped the source, at a cost of 53 bytes minified:
 
-  * `t/20-04`, 3 cases (PROPS, PROPV, MKOBJ): when an object has both the
-    names `""` and `"\u0000"`, Opera's `for-in` lists only one of them.
-  * `t/20-91`, "Repeated string doubling": the browser crashes, which ends the
-    file. Opera also hangs when a plain script doubles a string past 2^21
-    characters, well below the default `mem` limit. "Repeated array doubling"
-    passes but needs over 60 seconds, as large arrays get disproportionately
-    slow. The other ten cases pass when selected one at a time.
-
-With that build `t/02` (17s) and `t/20-91` need more than the default timeout,
-and `t/20-90` comes close to it.
+  * Its regex parser rejects the surrogate/noncharacter literal in the
+    `A_RAISE` case of `act` unless the `(?:^|[^\ud800-\udbff])` alternative
+    comes first (the order is otherwise arbitrary; `new RegExp` accepts any
+    order). Keep it first. Cost: none.
+  * `for-in` lists only one of the names `""` and `"\0"` when an object has
+    both: whichever was added second is skipped. `keys()` therefore skips both
+    in its loop (every other name compares `> "\0"`) and appends them by
+    `owns` tests. `hasKeys` needs only one name, so it is unaffected; `locate`
+    (the `graftPath` of an error) can miss a directive under such a name in
+    Opera, which only degrades a diagnostic. Cost: 53 bytes.
+  * A plain script hangs once a string passes 2^21 characters, and large
+    arrays get disproportionately slow. The default `mem` limit is therefore
+    4 MiB (it was 64 MiB), which still leaves the largest passing fixture 24x
+    headroom and stops file 91's doubling cases in milliseconds.
 
 ## Legacy findings
 

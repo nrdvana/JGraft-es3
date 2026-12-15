@@ -177,8 +177,8 @@ limit in milliseconds (default 10000), enforced by Perl even for synchronous loo
 the oldest device browsers. It is never chosen by default and is not part of `all`: it needs
 the development image (Xvfb and the `opera` wrapper), starts a browser per test file, and
 reports an uncaught error in a test file as a timeout because that browser has no
-`window.onerror`. Raise TESTJS_TIMEOUT for it. JGraft does not load there at present; see
-"The Opera engine" in IMPLEMENTATION.md.
+`window.onerror`. Raise TESTJS_TIMEOUT for it (60000 suffices). Engine quirks the source works around are
+listed under "The Opera engine" in IMPLEMENTATION.md.
 
 Most .t files are JavaScript with a one-line Perl preamble:
 
